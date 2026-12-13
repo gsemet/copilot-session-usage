@@ -8,23 +8,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import click
+from click.core import ParameterSource
 
 from copilot_session_usage._internal import copilot_cli, core, git, vscode
 
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
 
 
+_DATE_FORMATS_HELP = "ISO 8601, DD/MM/YYYY, or a duration such as 1month, 2weeks, 36h"
 _SINCE_HELP = (
-    "Only count calls at or after DATE (ISO 8601 with timezone). Sessions are selected by "
+    f"Only count calls at or after DATE ({_DATE_FORMATS_HELP}). Sessions are selected by "
     "activity, not creation date; sessions with no in-window call are omitted."
 )
 _UNTIL_HELP = (
-    "Only count calls at or before DATE (ISO 8601 with timezone). Sessions with no "
+    f"Only count calls at or before DATE ({_DATE_FORMATS_HELP}). Sessions with no "
     "in-window call are omitted."
 )
 _LAST_HELP = (
-    "Only count calls within the last DURATION (e.g. 7d, 24h, 30m). Sessions with no "
-    "in-window call are omitted."
+    "Only count calls within the last DURATION (e.g. 7d, 24h, 30m, 1month, 2weeks). "
+    "Sessions with no in-window call are omitted."
 )
 
 
@@ -51,12 +53,12 @@ _LAST_HELP = (
     "--agent",
     "agent",
     type=click.Choice(("vscode", "cli", "all")),
-    default="vscode",
+    default="all",
     show_default=True,
     help=(
-        "Provider for session discovery: 'vscode' (VS Code Copilot Chat debug logs), "
-        "'cli' (Copilot CLI/Copilot App local sessions), or the explicit opt-in combined "
-        "mode 'all' (discovers and dedups sessions from each provider by UUID)."
+        "Provider for session discovery: 'all' (VS Code + Copilot CLI/Copilot App combined, "
+        "deduplicated by UUID), 'vscode' (VS Code Copilot Chat debug logs only), or 'cli' "
+        "(Copilot CLI/Copilot App local sessions only)."
     ),
 )
 @click.pass_context
@@ -74,11 +76,12 @@ def cli(
     token counts, estimated USD spend, model breakdowns, duration, and
     skill/tool attribution.
 
-    Sessions are auto-discovered per --agent: from VS Code workspaceStorage
-    (override with --workspace-storage), from the Copilot CLI/App
-    session-state root (override with --session-root), or from both
-    explicitly with --agent all. Use the subcommands below to analyze
-    individual sessions, the latest session, or batches.
+    By default (``--agent all``), sessions are auto-discovered across both
+    VS Code workspaceStorage (override with --workspace-storage) and the
+    Copilot CLI/App session-state root (override with --session-root). Narrow
+    to a single provider with ``--agent vscode`` or ``--agent cli``. Use the
+    subcommands below to analyze individual sessions, the latest session, or
+    batches.
 
     Output is controlled by --detail (minimal / compact / full) and
     --format (table / json / detailed). Key capabilities include per-model
@@ -92,9 +95,23 @@ def cli(
     ctx.obj["agent"] = agent
 
 
+def _effective_agent(ctx: click.Context) -> str:
+    """Return the active provider, narrowing default ``all`` when one root override is set."""
+    agent: str = ctx.obj.get("agent", "all")
+    root_ctx = ctx.find_root()
+    if root_ctx.get_parameter_source("agent") == ParameterSource.DEFAULT:
+        has_ws = bool(ctx.obj.get("workspace_storage"))
+        has_cli = bool(ctx.obj.get("session_root"))
+        if has_ws and not has_cli:
+            return "vscode"
+        if has_cli and not has_ws:
+            return "cli"
+    return agent
+
+
 def _provider_roots(ctx: click.Context) -> dict[str, list[Path]]:
     """Resolve discovery roots for the active agent(s) from CLI context."""
-    agent = ctx.obj.get("agent", "vscode")
+    agent = _effective_agent(ctx)
     roots: dict[str, list[Path]] = {}
     if agent == "all":
         workspace_storage = ctx.obj.get("workspace_storage")
@@ -123,6 +140,56 @@ def _provider_roots(ctx: click.Context) -> dict[str, list[Path]]:
     else:
         roots["cli"] = copilot_cli.resolve_session_state_roots(ctx.obj.get("session_root"))
     return roots
+
+
+def _parse_date_option(value: str | None, option: str) -> int | None:
+    """Parse a --since/--until value to epoch ms, failing loudly on bad input."""
+    if not value:
+        return None
+    try:
+        return core.parse_date_bound(value)
+    except ValueError as exc:
+        raise click.ClickException(f"{option}: {exc}") from None
+
+
+def _resolve_window(
+    since: str | None,
+    until: str | None,
+    last_window: str | None,
+) -> tuple[int | None, int | None]:
+    """Resolve ``--since``, ``--until``, and ``--last`` into ``(since_ms, until_ms)``."""
+    if since and last_window:
+        raise click.ClickException("Use either --since or --last, not both.")
+    since_ms = _parse_date_option(since, "--since")
+    if last_window:
+        since_ms = core.parse_last_window_to_ms(last_window)
+        if since_ms is None:
+            raise click.ClickException(
+                f"invalid --last value: {last_window!r}. Use e.g. 7d, 24h, 30m, 1month, 2weeks."
+            )
+    until_ms = _parse_date_option(until, "--until")
+    return since_ms, until_ms
+
+
+def _filter_discovered_sessions(
+    sessions: list[dict],
+    *,
+    until_ms: int | None = None,
+    title_filter: str | None = None,
+    name: str | None = None,
+) -> list[dict]:
+    """Apply metadata-level ``--until``, ``--title``, and ``--name`` filters."""
+    if until_ms is not None:
+        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
+    if title_filter:
+        lower = title_filter.lower()
+        sessions = [s for s in sessions if lower in (s.get("title") or "").lower()]
+    if name:
+        try:
+            sessions = core.filter_sessions_by_name(sessions, name)
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
+    return sessions
 
 
 def _discover_sessions(
@@ -180,37 +247,41 @@ def _analyze_session_record(
     since_ms: int | None = None,
     until_ms: int | None = None,
 ) -> dict | None:
-    """Analyze a session-metadata record produced by either provider's discovery.
-
-    With a call window, returns ``None`` for a session with no in-window calls.
-    """
-    session_dir = Path(session["debug_log_dir"])
-    if session.get("provider") == "cli":
-        result = copilot_cli.analyze_cli_session(
-            session_dir, pricing, since_ms=since_ms, until_ms=until_ms
-        )
-    else:
-        result = core.analyze_session(session_dir, pricing, since_ms=since_ms, until_ms=until_ms)
-    if (since_ms is not None or until_ms is not None) and not (
-        result.get("total", {}).get("llm_calls")
-    ):
-        return None
-    result["title"] = session.get("title") or result.get("title")
-    result["provider"] = session.get("provider", result.get("provider", "vscode"))
-    return result
+    """Analyze a session-metadata record produced by either provider's discovery."""
+    return core.analyze_session_record(session, pricing, since_ms, until_ms)
 
 
-def _analyze_path(agent: str, path: Path, pricing: dict) -> dict:
-    """Analyze a single session by explicit PATH, honoring --agent (not 'all')."""
-    if agent == "all":
-        msg = "PATH-based analysis requires a single provider; pass --agent vscode or --agent cli."
-        raise click.ClickException(msg)
-    if agent == "cli":
+def _analyze_many(
+    sessions: list[dict],
+    pricing: dict,
+    since_ms: int | None,
+    until_ms: int | None,
+    *,
+    limit: int | None = None,
+) -> list[dict]:
+    """Analyze sessions in order, parallelizing large workloads."""
+    return core.analyze_many_sessions(
+        sessions, pricing, since_ms, until_ms, limit=limit, parallel=True
+    )
+
+
+def _analyze_path(
+    agent: str,
+    path: Path,
+    pricing: dict,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+) -> dict:
+    """Analyze a single session by explicit PATH, auto-detecting when agent is ``all``."""
+    resolved = core.detect_path_provider(path) if agent == "all" else agent
+    if resolved == "cli":
         try:
-            return copilot_cli.analyze_cli_session(path, pricing)
+            return copilot_cli.analyze_cli_session(
+                path, pricing, since_ms=since_ms, until_ms=until_ms
+            )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-    return core.analyze_session(path, pricing)
+    return core.analyze_session(path, pricing, since_ms=since_ms, until_ms=until_ms)
 
 
 def _find_session_dir_by_id(ctx: click.Context, session_id: str) -> tuple[Path, str] | None:
@@ -396,6 +467,7 @@ def _shape_analysis_result(
     metavar="REGEX",
     help="Analyze sessions whose title matches REGEX (case-insensitive).",
 )
+@click.option("--last", "last_window", metavar="DURATION", help=_LAST_HELP)
 @click.option("--since", metavar="DATE", help=_SINCE_HELP)
 @click.option("--until", metavar="DATE", help=_UNTIL_HELP)
 @click.option(
@@ -436,6 +508,7 @@ def analyze(
     title_filter: str | None,
     latest: bool,
     name: str | None,
+    last_window: str | None,
     since: str | None,
     until: str | None,
     workspace: str | None,
@@ -447,8 +520,8 @@ def analyze(
     """Analyze a single session by PATH, or many sessions by --name regex.
 
     PATH is the fastest path: no discovery needed. When --name is given
-    instead, sessions are discovered from workspace storage, filtered by
-    the regex and optional date range, and analyzed in one pass. Use
+    instead, sessions are discovered across the active provider(s), filtered
+    by the regex and optional date range, and analyzed in one pass. Use
     --aggregate to roll them up into a single efficiency summary.
     """
     if query_help:
@@ -464,15 +537,17 @@ def analyze(
     if not log_dir and not name and not title_filter:
         raise click.ClickException("Provide a PATH or --name regex or --title substring.")
 
+    since_ms, until_ms = _resolve_window(since, until, last_window)
     out_path = Path(output_path) if output_path else None
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
+    agent = _effective_agent(ctx)
+    pricing = _load_pricing_for_agent(agent)
 
     if log_dir:
         session_dir = Path(log_dir)
         if not session_dir.exists():
             msg = f"log directory not found: {session_dir}"
             raise click.ClickException(msg)
-        result = _analyze_path(ctx.obj.get("agent", "vscode"), session_dir, pricing)
+        result = _analyze_path(agent, session_dir, pricing, since_ms=since_ms, until_ms=until_ms)
         shaped = _shape_analysis_result(
             result,
             detail=detail,
@@ -487,38 +562,26 @@ def analyze(
         core.emit(output, core.normalize_format(format_), out_path)
         return
 
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
     sessions = _discover_sessions(
         ctx,
-        limit=1000,
+        limit=sys.maxsize,
         workspace_filter=workspace,
         require_logs=True,
         active_since_ms=since_ms,
     )
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
-    if name:
-        try:
-            sessions = core.filter_sessions_by_name(sessions, name)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+    sessions = _filter_discovered_sessions(
+        sessions, until_ms=until_ms, title_filter=title_filter, name=name
+    )
     if not sessions:
         raise click.ClickException("no sessions matched the given filters.")
 
-    if latest:
-        sessions = [sessions[0]]
-
-    results: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        record = _analyze_session_record(session, pricing, since_ms, until_ms)
-        if record is not None:
-            results.append(record)
+    results = _analyze_many(
+        sessions,
+        pricing,
+        since_ms,
+        until_ms,
+        limit=1 if latest else 1000,
+    )
 
     payload: object
     if aggregate:
@@ -566,12 +629,12 @@ def latest(
         msg = "no session logs found for the active provider(s)."
         raise click.ClickException(msg)
     session_dir, provider = found
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
     if provider == "cli":
         result = copilot_cli.analyze_cli_session(session_dir, pricing)
     else:
         result = core.analyze_session(session_dir, pricing)
-        ws_roots = vscode.resolve_ws_roots(ctx.obj.get("workspace_storage"))
+        ws_roots = _provider_roots(ctx).get("vscode", [])
         meta = vscode.find_session_metadata_by_id(session_dir.name, ws_roots)
         result["title"] = meta.get("title") if meta else result.get("title")
     detail = "minimal" if minimal else core.resolve_detail(detail, format_)
@@ -624,7 +687,7 @@ def find_by_title(
     if not session_dir.exists():
         msg = f"session logs not present at: {session_dir}"
         raise click.ClickException(msg)
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
     result = _analyze_session_record(match, pricing)
     assert result is not None  # no call window: never dropped
     detail = "minimal" if minimal else core.resolve_detail(detail, format_)
@@ -660,12 +723,12 @@ def analyze_by_id(
         msg = f"no session logs found for session ID: {session_id}"
         raise click.ClickException(msg)
     session_dir, provider = found
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
     if provider == "cli":
         result = copilot_cli.analyze_cli_session(session_dir, pricing)
     else:
         result = core.analyze_session(session_dir, pricing)
-        ws_roots = vscode.resolve_ws_roots(ctx.obj.get("workspace_storage"))
+        ws_roots = _provider_roots(ctx).get("vscode", [])
         meta = vscode.find_session_metadata_by_id(session_id, ws_roots)
         result["title"] = meta.get("title") if meta else result.get("title")
     shaped = _shape_analysis_result(
@@ -692,6 +755,7 @@ def analyze_by_id(
     show_default=True,
     help="Max sessions to return.",
 )
+@click.option("--last", "last_window", metavar="DURATION", help=_LAST_HELP)
 @click.option("--since", metavar="DATE", help=_SINCE_HELP)
 @click.option("--until", metavar="DATE", help=_UNTIL_HELP)
 @click.option(
@@ -719,6 +783,7 @@ def analyze_by_id(
 def list_sessions(
     ctx: click.Context,
     limit: int,
+    last_window: str | None,
     since: str | None,
     until: str | None,
     workspace: str | None,
@@ -733,49 +798,27 @@ def list_sessions(
 
     Without --dir, sessions are discovered from the active --agent's default
     roots (VS Code workspace storage, the Copilot CLI/App session-state
-    root, or all). With --dir, PATH is scanned for session directories in
-    the active --agent's layout instead: VS Code debug-log session
-    directories for --agent vscode (the default), or Copilot CLI/App
-    ``<uuid>/events.jsonl`` session directories for --agent cli. --dir
-    requires a single provider; it is not supported with --agent all.
+    root, or both under the default ``--agent all``). With --dir, PATH is
+    scanned for session directories in the active --agent's layout (or
+    auto-detected when ``--agent all`` is active).
     """
     out_path = Path(output_path) if output_path else None
     analyze_sessions = costs or bool(dir_path)
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
-
-    if dir_path:
-        debug_dir = Path(dir_path)
-        if not debug_dir.exists():
-            msg = f"directory not found: {debug_dir}"
-            raise click.ClickException(msg)
-        agent = ctx.obj.get("agent", "vscode")
-        if agent == "all":
-            msg = (
-                "listing --dir sessions requires a single provider; pass --agent vscode or "
-                "--agent cli."
-            )
-            raise click.ClickException(msg)
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
+    agent = _effective_agent(ctx)
+    pricing = _load_pricing_for_agent(agent)
+    since_ms, until_ms = _resolve_window(since, until, last_window)
     windowed = since_ms is not None or until_ms is not None
-    # With a window, discover every mtime-eligible candidate (cheap metadata,
-    # newest first) and stop parsing once ``limit`` sessions match, so an older
-    # resumed session is never hidden by a discovery cap.
-    discover_limit = sys.maxsize if windowed else limit
+    # Discover without a premature cap whenever metadata or call-window filters
+    # are active so older or filtered sessions are never hidden by the limit.
+    discover_limit = sys.maxsize if (windowed or title_filter or name) else limit
 
     if dir_path:
         debug_dir = Path(dir_path)
         if not debug_dir.exists():
             msg = f"directory not found: {debug_dir}"
             raise click.ClickException(msg)
-        agent = ctx.obj.get("agent", "vscode")
-        if agent == "all":
-            msg = (
-                "listing --dir sessions requires a single provider; pass --agent vscode or "
-                "--agent cli."
-            )
-            raise click.ClickException(msg)
-        if agent == "cli":
+        dir_agent = core.detect_dir_provider(debug_dir) if agent == "all" else agent
+        if dir_agent == "cli":
             # Treat PATH as a Copilot CLI session-root override (a directory
             # of <uuid>/events.jsonl session directories), not the VS Code
             # debug-logs layout used below.
@@ -799,28 +842,12 @@ def list_sessions(
             active_since_ms=since_ms,
         )
 
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
-    if name:
-        try:
-            sessions = core.filter_sessions_by_name(sessions, name)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+    sessions = _filter_discovered_sessions(
+        sessions, until_ms=until_ms, title_filter=title_filter, name=name
+    )
 
     if analyze_sessions:
-        analyzed: list[dict] = []
-        for session in sessions:
-            if len(analyzed) >= limit:
-                break
-            session_dir = Path(session["debug_log_dir"])
-            if not session_dir.exists():
-                continue
-            record = _analyze_session_record(session, pricing, since_ms, until_ms)
-            if record is not None:
-                analyzed.append(record)
-        sessions = analyzed
+        sessions = _analyze_many(sessions, pricing, since_ms, until_ms, limit=limit)
     elif windowed:
         matched: list[dict] = []
         for session in sessions:
@@ -837,17 +864,19 @@ def list_sessions(
 @cli.command()
 @core.analysis_options
 @core.title_filter_option
+@click.option("--last", "last_window", metavar="DURATION", help=_LAST_HELP)
 @click.option("--since", metavar="DATE", help=_SINCE_HELP)
 @click.option("--until", metavar="DATE", help=_UNTIL_HELP)
 @click.option(
     "--workspace", metavar="PATH", help="Only consider sessions from this workspace folder."
 )
 @click.option("--name", metavar="REGEX", help="Only sessions whose title or ID matches REGEX.")
-@click.argument("count", type=int, metavar="N")
+@click.argument("count", type=click.IntRange(min=1), metavar="[N]", required=False)
 @click.pass_context
 def batch(
     ctx: click.Context,
-    count: int,
+    count: int | None,
+    last_window: str | None,
     since: str | None,
     until: str | None,
     workspace: str | None,
@@ -860,37 +889,30 @@ def batch(
 ) -> None:
     """Analyze the N most recent sessions in one invocation.
 
+    Without N, every session matching the filters (e.g. --since) is analyzed.
+
     Always returns {"summary": {...}, "sessions": [...]}: a pre-computed
     aggregate across all N sessions plus a per-session array shaped by
     --detail. Much faster than N separate `id` invocations.
     """
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
+    since_ms, until_ms = _resolve_window(since, until, last_window)
+    discover_limit = (
+        sys.maxsize
+        if (count is None or since_ms is not None or until_ms is not None or title_filter or name)
+        else count
+    )
     sessions = _discover_sessions(
         ctx,
-        limit=count,
+        limit=discover_limit,
         workspace_filter=workspace,
         require_logs=True,
         active_since_ms=since_ms,
     )
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
-    if name:
-        try:
-            sessions = core.filter_sessions_by_name(sessions, name)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
-    results: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        record = _analyze_session_record(session, pricing, since_ms, until_ms)
-        if record is not None:
-            results.append(record)
+    sessions = _filter_discovered_sessions(
+        sessions, until_ms=until_ms, title_filter=title_filter, name=name
+    )
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
+    results = _analyze_many(sessions, pricing, since_ms, until_ms, limit=count)
     detail = "minimal" if minimal else core.resolve_detail(detail, format_)
     out_path = Path(output_path) if output_path else None
     core.emit(core.shape_batch(results, detail), core.normalize_format(format_), out_path)
@@ -942,39 +964,23 @@ def span(
     token-based estimate. Do not recompute costs from the token counts. With
     --since/--until/--last, only calls inside the window are counted.
     """
-    since_ms = core.parse_since_to_ms(since) if since else None
-    if last_window:
-        since_ms = core.parse_last_window_to_ms(last_window)
-        if since_ms is None:
-            raise click.ClickException(
-                f"invalid --last value: {last_window!r}. Use e.g. 7d, 24h, 30m."
-            )
-    until_ms = core.parse_since_to_ms(until) if until else None
+    since_ms, until_ms = _resolve_window(since, until, last_window)
+    needs_full_scan = (
+        since_ms is not None or until_ms is not None or bool(title_filter) or bool(name)
+    )
     sessions = _discover_sessions(
         ctx,
-        limit=limit,
+        limit=sys.maxsize if needs_full_scan else limit,
         workspace_filter=workspace,
         require_logs=True,
         active_since_ms=since_ms,
     )
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
-    if name:
-        try:
-            sessions = core.filter_sessions_by_name(sessions, name)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+    sessions = _filter_discovered_sessions(
+        sessions, until_ms=until_ms, title_filter=title_filter, name=name
+    )
 
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
-    results: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if session_dir.exists():
-            record = _analyze_session_record(session, pricing, since_ms, until_ms)
-            if record is not None:
-                results.append(record)
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
+    results = _analyze_many(sessions, pricing, since_ms, until_ms, limit=limit)
     payload = core.shape_span_report(
         results,
         since=since,
@@ -991,10 +997,10 @@ def span(
     "--last",
     "last_window",
     metavar="DURATION",
-    help="Only calls within the last DURATION (e.g. 7d, 24h, 30m).",
+    help=_LAST_HELP,
 )
-@click.option("--since", metavar="DATE", help="Only calls at or after DATE (ISO 8601).")
-@click.option("--until", metavar="DATE", help="Only calls at or before DATE (ISO 8601).")
+@click.option("--since", metavar="DATE", help=_SINCE_HELP)
+@click.option("--until", metavar="DATE", help=_UNTIL_HELP)
 @click.option(
     "--workspace", metavar="PATH", help="Only consider sessions from this workspace folder."
 )
@@ -1033,54 +1039,25 @@ def calls_command(
     nano_aiu, estimated_usd, cost_source (billed/estimated), agent, agent_id,
     initiator, kind (request/compaction), skill.
     """
-    since_ms = core.parse_since_to_ms(since) if since else None
-    if last_window:
-        since_ms = core.parse_last_window_to_ms(last_window)
-        if since_ms is None:
-            raise click.ClickException(
-                f"invalid --last value: {last_window!r}. Use e.g. 7d, 24h, 30m."
-            )
-    until_ms = core.parse_since_to_ms(until) if until else None
+    since_ms, until_ms = _resolve_window(since, until, last_window)
+    needs_full_scan = (
+        since_ms is not None or until_ms is not None or bool(title_filter) or bool(name)
+    )
     sessions = _discover_sessions(
         ctx,
-        limit=limit,
+        limit=sys.maxsize if needs_full_scan else limit,
         workspace_filter=workspace,
         require_logs=True,
         active_since_ms=since_ms,
     )
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
-    if name:
-        try:
-            sessions = core.filter_sessions_by_name(sessions, name)
-        except ValueError as exc:
-            raise click.ClickException(str(exc)) from exc
+    sessions = _filter_discovered_sessions(
+        sessions, until_ms=until_ms, title_filter=title_filter, name=name
+    )
 
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
-    exported: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        provider = session.get("provider", "vscode")
-        if provider == "cli":
-            session_calls = copilot_cli.collect_cli_calls(session_dir)
-        else:
-            session_calls = core.collect_vscode_session_calls(
-                session_dir, core.build_skill_timeline(session_dir)
-            )["calls"]
-        session_calls = core.filter_calls_by_window(session_calls, since_ms, until_ms)
-        exported.extend(
-            core.session_calls_for_export(
-                session_calls,
-                pricing,
-                session_id=session.get("session_id") or session_dir.name,
-                provider=provider,
-            )
-        )
-    exported.sort(key=lambda c: (c["ts_ms"] is None, c["ts_ms"] or 0, c["session_id"] or ""))
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
+    exported = core.collect_many_calls(
+        sessions, pricing, since_ms, until_ms, limit=limit, parallel=True
+    )
     text = "".join(json.dumps(c, sort_keys=True) + "\n" for c in exported)
     if output_path:
         Path(output_path).write_text(text, encoding="utf-8")
@@ -1177,17 +1154,21 @@ def amend_commit(
             raise click.ClickException("not inside a git repository.")
         repo = None
 
-    ws_roots = vscode.resolve_ws_roots(ctx.obj.get("workspace_storage"))
-    session_dirs: list[Path] = []
+    found_sessions: list[tuple[Path, str]] = []
     for sid in session_ids:
-        session_dir = vscode.find_session_dir_by_id(sid, ws_roots)
-        if not session_dir:
+        found = _find_session_dir_by_id(ctx, sid)
+        if not found:
             msg = f"no debug logs found for session ID: {sid}"
             raise click.ClickException(msg)
-        session_dirs.append(session_dir)
+        found_sessions.append(found)
 
-    pricing = core.load_pricing()
-    results = [core.analyze_session(session_dir, pricing) for session_dir in session_dirs]
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
+    results = [
+        copilot_cli.analyze_cli_session(session_dir, pricing)
+        if provider == "cli"
+        else core.analyze_session(session_dir, pricing)
+        for session_dir, provider in found_sessions
+    ]
     merged = core.merge_session_results(results)
     merged = core.shape_session(merged, "full")
     acc_trailers = core.build_session_usage_acc_trailers(merged, pricing)
@@ -1249,37 +1230,21 @@ def skills_command(
     Discovers sessions from workspace storage, analyzes each one, and rolls
     up per-skill token counts and estimated cost.
     """
-    since_ms = core.parse_since_to_ms(since) if since else None
-    if last_window:
-        since_ms = core.parse_last_window_to_ms(last_window)
-        if since_ms is None:
-            raise click.ClickException(
-                f"invalid --last value: {last_window!r}. Use e.g. 7d, 24h, 30m."
-            )
-    until_ms = core.parse_since_to_ms(until) if until else None
+    since_ms, until_ms = _resolve_window(since, until, last_window)
+    needs_full_scan = since_ms is not None or until_ms is not None or bool(title_filter)
     sessions = _discover_sessions(
         ctx,
-        limit=1000,
+        limit=sys.maxsize if needs_full_scan else 1000,
         workspace_filter=workspace,
         require_logs=True,
         active_since_ms=since_ms,
     )
-    if until_ms is not None:
-        sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    if title_filter:
-        sessions = [s for s in sessions if title_filter.lower() in (s.get("title") or "").lower()]
+    sessions = _filter_discovered_sessions(sessions, until_ms=until_ms, title_filter=title_filter)
     if not sessions:
         raise click.ClickException("no sessions matched the given filters.")
 
-    pricing = _load_pricing_for_agent(ctx.obj.get("agent", "vscode"))
-    results: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        record = _analyze_session_record(session, pricing, since_ms, until_ms)
-        if record is not None:
-            results.append(record)
+    pricing = _load_pricing_for_agent(_effective_agent(ctx))
+    results = _analyze_many(sessions, pricing, since_ms, until_ms, limit=1000)
 
     payload = core.aggregate_skills(results)
     out_path = Path(output_path) if output_path else None

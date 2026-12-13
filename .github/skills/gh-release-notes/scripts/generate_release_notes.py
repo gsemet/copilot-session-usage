@@ -45,6 +45,10 @@ MAINTENANCE_NOTES = (
 )
 
 
+class CopilotQuotaError(RuntimeError):
+    """Report a quota failure that cannot be resolved by retrying."""
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the command-line argument parser."""
     parser = argparse.ArgumentParser(
@@ -257,6 +261,43 @@ def require_copilot_token() -> None:
         raise RuntimeError("Set COPILOT_GITHUB_TOKEN or GH_TOKEN before running Copilot CLI.")
 
 
+def copilot_cli_failure(result: subprocess.CompletedProcess[str]) -> RuntimeError:
+    """Extract service errors without exposing prompts or tool output from the JSONL stream."""
+    diagnostic = ""
+    plain_error = ""
+    for line in result.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            if line.strip().lower().startswith(("error:", "fatal:", "gh:")):
+                plain_error = line.strip()
+            continue
+        if not isinstance(event, dict) or event.get("type") != "session.error":
+            continue
+        data = event.get("data")
+        if not isinstance(data, dict):
+            continue
+        message = data.get("message")
+        if isinstance(message, str) and message.strip():
+            diagnostic = message.strip()
+        if (
+            data.get("errorCode") == "quota_exceeded"
+            or data.get("providerErrorCode") == "quota_exceeded"
+            or data.get("statusCode") == 402
+        ):
+            return CopilotQuotaError(
+                f"Copilot quota exhausted: {diagnostic or 'quota exceeded'}. "
+                "Restore the account's credits or supply reviewed release notes instead."
+            )
+        if not diagnostic and isinstance(data.get("errorCode"), str):
+            diagnostic = data["errorCode"]
+
+    diagnostic = diagnostic or result.stderr.strip() or plain_error or "No diagnostic was returned."
+    if len(diagnostic) > 2_000:
+        diagnostic = f"...{diagnostic[-2_000:]}"
+    return RuntimeError(f"Copilot CLI failed with exit code {result.returncode}: {diagnostic}")
+
+
 def run_copilot(
     repo: Path,
     prompt: str,
@@ -277,8 +318,7 @@ def run_copilot(
             f"Copilot CLI timed out after {COPILOT_TIMEOUT_SECONDS} seconds."
         ) from error
     if result.returncode != 0:
-        output = f"{result.stdout}\n{result.stderr}".strip()
-        raise RuntimeError(f"Copilot CLI failed with exit code {result.returncode}:\n{output}")
+        raise copilot_cli_failure(result)
     return parse_copilot_response(result.stdout)
 
 
@@ -429,6 +469,9 @@ def generate_release_notes(
             output.write_text(response, encoding="utf-8")
             validate_output(output)
             break
+        except CopilotQuotaError:
+            output.write_text("", encoding="utf-8")
+            raise
         except RuntimeError as error:
             print(f"Release-note attempt {attempt}/{MAX_GENERATION_ATTEMPTS} failed: {error}")
             if attempt == MAX_GENERATION_ATTEMPTS:

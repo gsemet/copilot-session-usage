@@ -18,8 +18,10 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import multiprocessing
 import os
 import re
+import sys
 import tempfile
 import urllib.error
 import urllib.request
@@ -1999,18 +2001,23 @@ def shape_session_minimal_skill(data: dict, skill_name: str) -> dict | None:
     return None
 
 
-def parse_last_window_to_ms(window: str) -> int | None:
-    """Parse a relative duration like ``7d``, ``24h``, ``30m`` to epoch ms.
+def parse_last_window_to_ms(window: str, now_ms: int | None = None) -> int | None:
+    """Parse a relative duration like ``7d``, ``24h``, ``30m``, ``1month`` to epoch ms.
 
-    Returns the timestamp ``window`` ago from now (UTC).
+    Accepts the same relative duration units as :func:`parse_date_bound` plus
+    bare ``m`` for minutes (backward-compatible with ``30m``). Returns the
+    timestamp ``window`` ago from now (UTC), or ``None`` when invalid.
     """
-    match = re.match(r"^(\d+)\s*([dhm])$", window.strip().lower())
+    match = _RELATIVE_RE.match(window.strip())
     if not match:
         return None
-    value = int(match.group(1))
-    unit = match.group(2)
-    delta_s = {"d": 86_400, "h": 3_600, "m": 60}.get(unit, 0) * value
-    return int((datetime.now(timezone.utc).timestamp() - delta_s) * 1000)
+    unit = _LAST_UNIT_ALIASES.get(match.group(2).lower())
+    amount = int(match.group(1))
+    if not unit or amount > _RELATIVE_MAX_AMOUNT:
+        return None
+    if now_ms is None:
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    return now_ms - amount * _RELATIVE_UNITS_MS[unit]
 
 
 def aggregate_skills(results: list[dict]) -> dict:
@@ -2163,6 +2170,340 @@ def parse_since_to_ms(since: Any) -> int | None:
         except ValueError:
             continue
     return None
+
+
+_RELATIVE_UNITS_MS = {
+    "min": 60_000,
+    "h": 3_600_000,
+    "d": 86_400_000,
+    "w": 7 * 86_400_000,
+    "mo": 30 * 86_400_000,
+    "y": 365 * 86_400_000,
+}
+_RELATIVE_UNIT_ALIASES = {
+    "min": "min", "mins": "min", "minute": "min", "minutes": "min",
+    "h": "h", "hr": "h", "hrs": "h", "hour": "h", "hours": "h",
+    "d": "d", "day": "d", "days": "d",
+    "w": "w", "wk": "w", "week": "w", "weeks": "w",
+    "mo": "mo", "month": "mo", "months": "mo",
+    "y": "y", "yr": "y", "year": "y", "years": "y",
+}  # fmt: skip
+_LAST_UNIT_ALIASES = {"m": "min", **_RELATIVE_UNIT_ALIASES}
+_RELATIVE_MAX_AMOUNT = 100_000
+_RELATIVE_RE = re.compile(r"^(\d+)\s*([a-z]+)(?:\s+ago)?$", re.IGNORECASE)
+
+_PARALLEL_MIN_SESSIONS = 4
+_PARALLEL_MIN_BYTES = 5_000_000  # below this, process start-up costs more than it saves
+
+
+def detect_path_provider(path: Path) -> str:
+    """Auto-detect whether an explicit session ``path`` is ``cli`` or ``vscode``."""
+    if path.is_dir():
+        return "cli" if (path / "events.jsonl").is_file() else "vscode"
+    if path.is_file():
+        if path.name == "events.jsonl":
+            return "cli"
+        try:
+            with path.open(encoding="utf-8") as handle:
+                for raw in handle:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    if (
+                        isinstance(obj, dict)
+                        and isinstance(obj.get("type"), str)
+                        and "." in obj["type"]
+                    ):
+                        return "cli"
+                    break
+        except (OSError, json.JSONDecodeError):
+            pass
+    return "vscode"
+
+
+def detect_dir_provider(root: Path) -> str:
+    """Auto-detect whether a session collection directory is ``cli`` or ``vscode``."""
+    from copilot_session_usage._internal import copilot_cli  # noqa: PLC0415
+
+    if root.is_dir():
+        try:
+            for child in root.iterdir():
+                if copilot_cli.is_valid_session_dir(child):
+                    return "cli"
+        except OSError:
+            pass
+    return "vscode"
+
+
+def analyze_session_record(
+    session: dict,
+    pricing: dict,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+) -> dict | None:
+    """Analyze a discovered session metadata record from either provider.
+
+    When a call window is given, returns ``None`` for a session with no
+    in-window calls. Kept at module top level so ``ProcessPoolExecutor`` can
+    pickle it across platforms.
+    """
+    from copilot_session_usage._internal import copilot_cli  # noqa: PLC0415
+
+    session_dir = Path(session["debug_log_dir"])
+    if session.get("provider") == "cli":
+        result = copilot_cli.analyze_cli_session(
+            session_dir, pricing, since_ms=since_ms, until_ms=until_ms
+        )
+    else:
+        result = analyze_session(session_dir, pricing, since_ms=since_ms, until_ms=until_ms)
+    if (since_ms is not None or until_ms is not None) and not (
+        result.get("total", {}).get("llm_calls")
+    ):
+        return None
+    result["title"] = session.get("title") or result.get("title")
+    result["provider"] = session.get("provider", result.get("provider", "vscode"))
+    return result
+
+
+def _logs_reach_threshold(sessions: list[dict], threshold: int) -> bool:
+    """Return True as soon as total log directory bytes reach ``threshold``."""
+    if threshold <= 0:
+        return True
+    total = 0
+    for session in sessions:
+        root = Path(session["debug_log_dir"])
+        try:
+            for path in root.rglob("*"):
+                if path.is_file():
+                    total += path.stat().st_size
+                    if total >= threshold:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _can_spawn_pool() -> bool:
+    """Return True when spawning worker processes is safe in this interpreter.
+
+    On macOS and Windows, ``ProcessPoolExecutor`` uses ``spawn``, which
+    re-imports ``__main__``. Spawning from an unguarded top-level script,
+    ``<stdin>``, or a non-main process would re-execute user code or fail.
+    """
+    if multiprocessing.current_process().name != "MainProcess":
+        return False
+    main_mod = sys.modules.get("__main__")
+    main_file = getattr(main_mod, "__file__", None)
+    return isinstance(main_file, str) and bool(main_file) and Path(main_file).is_file()
+
+
+def _run_analysis_chunk(
+    chunk: list[dict],
+    pricing: dict,
+    since_ms: int | None,
+    until_ms: int | None,
+    *,
+    parallel: bool = False,
+) -> list[dict]:
+    """Analyze one chunk of sessions, using a process pool when workload justifies it."""
+    records: list[dict | None] | None = None
+    if (
+        parallel
+        and len(chunk) >= _PARALLEL_MIN_SESSIONS
+        and _can_spawn_pool()
+        and _logs_reach_threshold(chunk, _PARALLEL_MIN_BYTES)
+    ):
+        from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+        from concurrent.futures.process import BrokenProcessPool  # noqa: PLC0415
+
+        pool = None
+        try:
+            pool = ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, 8))
+            futures = [
+                pool.submit(analyze_session_record, s, pricing, since_ms, until_ms) for s in chunk
+            ]
+            records = [f.result() for f in futures]
+        except (BrokenProcessPool, OSError, PermissionError, RuntimeError):
+            records = None
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+    if records is None:
+        records = [analyze_session_record(s, pricing, since_ms, until_ms) for s in chunk]
+    return [r for r in records if r is not None]
+
+
+def analyze_many_sessions(
+    sessions: list[dict],
+    pricing: dict,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    *,
+    limit: int | None = None,
+    parallel: bool = False,
+) -> list[dict]:
+    """Analyze sessions in order, optionally parallelizing large CPU-bound workloads.
+
+    When ``limit`` is provided alongside a call window, sessions are processed
+    in chunks so we stop once ``limit`` non-empty sessions have been collected
+    instead of parsing the entire history. ``parallel`` defaults to False so
+    library callers (including unguarded top-level scripts on macOS/Windows)
+    never trigger unsafe ``spawn`` re-execution; CLI commands opt in explicitly.
+    """
+    todo = [s for s in sessions if Path(s["debug_log_dir"]).exists()]
+    if limit is not None and since_ms is None and until_ms is None:
+        todo = todo[:limit]
+    if limit is None:
+        return _run_analysis_chunk(todo, pricing, since_ms, until_ms, parallel=parallel)
+
+    results: list[dict] = []
+    chunk_size = max(limit * 2, 16)
+    for start in range(0, len(todo), chunk_size):
+        chunk = todo[start : start + chunk_size]
+        results.extend(_run_analysis_chunk(chunk, pricing, since_ms, until_ms, parallel=parallel))
+        if len(results) >= limit:
+            break
+    return results[:limit]
+
+
+def collect_session_calls_record(
+    session: dict,
+    pricing: dict,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+) -> list[dict]:
+    """Collect and price in-window call records for one discovered session."""
+    from copilot_session_usage._internal import copilot_cli  # noqa: PLC0415
+
+    session_dir = Path(session["debug_log_dir"])
+    if not session_dir.exists():
+        return []
+    provider = session.get("provider", "vscode")
+    if provider == "cli":
+        session_id, calls = copilot_cli.collect_cli_calls_with_id(session_dir)
+    else:
+        calls = collect_vscode_session_calls(session_dir, build_skill_timeline(session_dir))[
+            "calls"
+        ]
+        session_id = session.get("session_id") or session_dir.name
+    calls = filter_calls_by_window(calls, since_ms, until_ms)
+    return session_calls_for_export(
+        calls,
+        pricing,
+        session_id=session_id,
+        provider=provider,
+    )
+
+
+def _run_calls_chunk(
+    chunk: list[dict],
+    pricing: dict,
+    since_ms: int | None,
+    until_ms: int | None,
+    *,
+    parallel: bool = False,
+) -> list[list[dict]]:
+    """Collect call lists for one chunk of sessions, preserving input order."""
+    batches: list[list[dict]] | None = None
+    if (
+        parallel
+        and len(chunk) >= _PARALLEL_MIN_SESSIONS
+        and _can_spawn_pool()
+        and _logs_reach_threshold(chunk, _PARALLEL_MIN_BYTES)
+    ):
+        from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+        from concurrent.futures.process import BrokenProcessPool  # noqa: PLC0415
+
+        pool = None
+        try:
+            pool = ProcessPoolExecutor(max_workers=min(os.cpu_count() or 1, 8))
+            futures = [
+                pool.submit(collect_session_calls_record, s, pricing, since_ms, until_ms)
+                for s in chunk
+            ]
+            batches = [f.result() for f in futures]
+        except (BrokenProcessPool, OSError, PermissionError, RuntimeError):
+            batches = None
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+    if batches is None:
+        batches = [collect_session_calls_record(s, pricing, since_ms, until_ms) for s in chunk]
+    return batches
+
+
+def collect_many_calls(
+    sessions: list[dict],
+    pricing: dict,
+    since_ms: int | None = None,
+    until_ms: int | None = None,
+    *,
+    limit: int | None = None,
+    parallel: bool = False,
+) -> list[dict]:
+    """Collect, price, and sort calls across sessions, optionally in parallel.
+
+    When ``limit`` is provided alongside a call window, sessions are processed
+    in chunks and only sessions with at least one in-window call count toward
+    ``limit``, matching ``batch`` and ``span``.
+    """
+    todo = [s for s in sessions if Path(s["debug_log_dir"]).exists()]
+    windowed = since_ms is not None or until_ms is not None
+    if limit is not None and not windowed:
+        todo = todo[:limit]
+
+    exported: list[dict] = []
+    if limit is None or not windowed:
+        for batch in _run_calls_chunk(todo, pricing, since_ms, until_ms, parallel=parallel):
+            exported.extend(batch)
+    else:
+        matched_sessions = 0
+        chunk_size = max(limit * 2, 16)
+        for start in range(0, len(todo), chunk_size):
+            chunk = todo[start : start + chunk_size]
+            for batch in _run_calls_chunk(chunk, pricing, since_ms, until_ms, parallel=parallel):
+                if batch:
+                    exported.extend(batch)
+                    matched_sessions += 1
+                    if matched_sessions >= limit:
+                        break
+            if matched_sessions >= limit:
+                break
+
+    exported.sort(key=lambda c: (c["ts_ms"] is None, c["ts_ms"] or 0, c["session_id"] or ""))
+    return exported
+
+
+def parse_date_bound(value: str, now_ms: int | None = None) -> int:
+    """Strictly parse a user-supplied ``--since``/``--until`` bound to epoch ms.
+
+    Accepts ISO 8601, day-first ``DD/MM/YYYY`` and relative durations such as
+    ``1month``, ``2 weeks``, ``36h`` or ``7d ago`` (a month is 30 days, a year
+    365). Raises ``ValueError`` instead of silently returning ``None``: an
+    ignored bound would turn a windowed query into a full scan.
+    """
+    text = value.strip()
+    parsed = parse_since_to_ms(text)
+    if parsed is not None:
+        return parsed
+    match = _RELATIVE_RE.match(text)
+    if match:
+        unit = _RELATIVE_UNIT_ALIASES.get(match.group(2).lower())
+        if unit and int(match.group(1)) <= _RELATIVE_MAX_AMOUNT:
+            if now_ms is None:
+                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            return now_ms - int(match.group(1)) * _RELATIVE_UNITS_MS[unit]
+    try:
+        dt = datetime.strptime(text, "%d/%m/%Y").replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        pass
+    msg = (
+        f"invalid date {value!r}: use ISO 8601 (2026-12-01), DD/MM/YYYY "
+        "or a duration like 1month, 2weeks, 36h (no bare 'm': write min or mo)."
+    )
+    raise ValueError(msg)
 
 
 def session_has_calls_in_window(
