@@ -417,7 +417,7 @@ def test_list_command_no_workspace_storage(runner, mocker):
         "copilot_session_usage._internal.vscode.default_workspace_storage_roots"
     )
     mock_roots.return_value = []
-    result = runner.invoke(cli, ["list"])
+    result = runner.invoke(cli, ["--agent", "vscode", "list"])
     assert result.exit_code != 0
     assert "No workspaceStorage directory found" in result.output
 
@@ -1004,11 +1004,19 @@ def test_agent_cli_analyze_invalid_path_reports_diagnostic(runner, tmp_path):
     assert "missing events.jsonl" in result.output
 
 
-def test_agent_all_analyze_by_path_rejected(runner, cli_root):
+def test_agent_all_analyze_by_path_autodetects(runner, cli_root, sample_session_dir):
     session_dir = cli_root / CLI_SESSION_ID
-    result = runner.invoke(cli, ["--agent", "all", "analyze", str(session_dir)])
-    assert result.exit_code != 0
-    assert "single provider" in result.output
+    cli_result = runner.invoke(
+        cli, ["--agent", "all", "analyze", str(session_dir), "--format", "json"]
+    )
+    assert cli_result.exit_code == 0
+    assert json.loads(cli_result.output)["provider"] == "cli"
+
+    vs_result = runner.invoke(
+        cli, ["--agent", "all", "analyze", str(sample_session_dir), "--format", "json"]
+    )
+    assert vs_result.exit_code == 0
+    assert json.loads(vs_result.output)["total"]["llm_calls"] >= 1
 
 
 def test_agent_cli_id_command(runner, cli_root):
@@ -1102,14 +1110,17 @@ def test_agent_cli_list_dir_with_costs_analyzes_cli_sessions(runner, cli_root):
     assert payload[0]["total"]["llm_calls"] == 1
 
 
-def test_agent_all_list_dir_rejected(runner, cli_root):
-    """`--dir` requires a single provider; 'all' is ambiguous between layouts."""
+def test_agent_all_list_dir_autodetects(runner, cli_root):
+    """`--dir` with `--agent all` auto-detects Copilot CLI session-state layout."""
     result = runner.invoke(
         cli,
-        ["--agent", "all", "list", "--dir", str(cli_root)],
+        ["--agent", "all", "list", "--dir", str(cli_root), "--format", "json"],
     )
-    assert result.exit_code != 0
-    assert "single provider" in result.output
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert len(payload) == 1
+    assert payload[0]["session_id"] == CLI_SESSION_ID
+    assert payload[0]["provider"] == "cli"
 
 
 def test_agent_cli_batch_command(runner, cli_root):
@@ -1451,3 +1462,147 @@ def test_batch_command_schema_version_and_summary(runner, two_sessions):
     assert payload["summary"]["session_count"] == 2
     assert payload["summary"]["llm_calls"] == 4
     assert "total_tokens" not in payload["summary"]
+
+
+def test_batch_without_count_is_unbounded(runner, mocker):
+    mock_list = mocker.patch("copilot_session_usage._internal.vscode.list_recent_sessions")
+    mock_list.return_value = []
+    result = runner.invoke(cli, ["batch", "--since", "01/12/2026"])
+    assert result.exit_code == 0
+    assert mock_list.call_args.kwargs["limit"] > 10**6
+
+
+def test_since_invalid_date_is_rejected(runner):
+    result = runner.invoke(cli, ["batch", "--since", "not-a-date"])
+    assert result.exit_code != 0
+    assert "--since" in result.output
+
+
+def test_since_day_first_slash_format():
+    from copilot_session_usage.cli import _parse_date_option
+
+    assert _parse_date_option("01/12/2026", "--since") == _parse_date_option(
+        "2026-12-01", "--since"
+    )
+
+
+def test_default_agent_is_all_and_merges_providers(runner, cli_root, tmp_path, mocker):
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.default_workspace_storage_roots",
+        return_value=[tmp_path],
+    )
+    mocker.patch(
+        "copilot_session_usage._internal.copilot_cli.default_session_state_roots",
+        return_value=[cli_root],
+    )
+    result = runner.invoke(cli, ["list", "--format", "json"])
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert any(s["session_id"] == CLI_SESSION_ID and s["provider"] == "cli" for s in payload)
+
+
+def test_batch_and_list_filter_before_limit(runner, tmp_path, mocker):
+    newer = _write_vscode_session(tmp_path, "sess-newer", [3_000_000])
+    older = _write_vscode_session(tmp_path, "sess-older", [1_000_000])
+    all_sessions = [newer, older]
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.default_workspace_storage_roots",
+        return_value=[tmp_path],
+    )
+    mocker.patch(
+        "copilot_session_usage._internal.copilot_cli.default_session_state_roots",
+        return_value=[],
+    )
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.list_recent_sessions",
+        side_effect=lambda *a, limit=20, **kw: all_sessions[:limit],
+    )
+
+    # Filtering by --title or --until with limit=1 must still return sess-older.
+    res_batch = runner.invoke(cli, ["batch", "1", "--title", "sess-older", "--format", "json"])
+    assert res_batch.exit_code == 0
+    assert [s["session_id"] for s in json.loads(res_batch.output)["sessions"]] == ["sess-older"]
+
+    res_until = runner.invoke(
+        cli, ["batch", "1", "--until", "1970-01-01T00:25:00Z", "--format", "json"]
+    )
+    assert res_until.exit_code == 0
+    assert [s["session_id"] for s in json.loads(res_until.output)["sessions"]] == ["sess-older"]
+
+    res_list = runner.invoke(
+        cli, ["list", "--limit", "1", "--title", "sess-older", "--format", "json"]
+    )
+    assert res_list.exit_code == 0
+    assert [s["session_id"] for s in json.loads(res_list.output)] == ["sess-older"]
+
+
+def test_batch_rejects_zero_count(runner):
+    result = runner.invoke(cli, ["batch", "0"])
+    assert result.exit_code != 0
+
+
+def test_analyze_path_honors_since_until(runner, sample_session_dir):
+    # sample_session_dir events are in 1970; a 2099 --since window must yield 0 calls.
+    result = runner.invoke(
+        cli,
+        ["analyze", str(sample_session_dir), "--since", "2099-01-01", "--format", "json"],
+    )
+    assert result.exit_code == 0
+    assert json.loads(result.output)["total"]["llm_calls"] == 0
+
+
+def test_last_accepts_months_and_rejects_conflict_with_since(runner, two_sessions):
+    ok = runner.invoke(cli, ["span", "--last", "1month", "--format", "json"])
+    assert ok.exit_code == 0
+
+    conflict = runner.invoke(cli, ["span", "--last", "7d", "--since", "1month"])
+    assert conflict.exit_code != 0
+    assert "not both" in conflict.output
+
+
+def test_amend_commit_supports_cli_session(runner, cli_root, tmp_path, mocker):
+    mocker.patch("copilot_session_usage._internal.git.is_git_repository", return_value=True)
+    result = runner.invoke(
+        cli,
+        [
+            "--agent",
+            "cli",
+            "--session-root",
+            str(cli_root),
+            "amend-commit",
+            "--session-id",
+            CLI_SESSION_ID,
+            "--dry-run",
+        ],
+    )
+    assert result.exit_code == 0
+    assert "Copilot-Session-Usage-AIC:" in result.output
+
+
+def test_span_and_calls_limit_skips_empty_in_window_sessions(runner, tmp_path, mocker):
+    empty_in_window = _write_vscode_session(tmp_path, "sess-empty", [1_000_000])
+    active = _write_vscode_session(tmp_path, "sess-active", [3_000_000])
+    all_sessions = [empty_in_window, active]
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.default_workspace_storage_roots",
+        return_value=[tmp_path],
+    )
+    mocker.patch(
+        "copilot_session_usage._internal.copilot_cli.default_session_state_roots",
+        return_value=[],
+    )
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.list_recent_sessions",
+        side_effect=lambda *a, limit=20, **kw: all_sessions[:limit],
+    )
+
+    res_span = runner.invoke(
+        cli, ["span", "--since", "1970-01-01T00:40:00Z", "--limit", "1", "--format", "json"]
+    )
+    assert res_span.exit_code == 0
+    assert [s["session_id"] for s in json.loads(res_span.output)["sessions"]] == ["sess-active"]
+
+    res_calls = runner.invoke(cli, ["calls", "--since", "1970-01-01T00:40:00Z", "--limit", "1"])
+    assert res_calls.exit_code == 0
+    rows = [json.loads(line) for line in res_calls.output.splitlines() if line.strip()]
+    assert [r["session_id"] for r in rows] == ["sess-active"]

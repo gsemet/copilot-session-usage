@@ -1,6 +1,7 @@
 """Tests for the release-note generation command."""
 
 import json
+import os
 import runpy
 import shutil
 import subprocess
@@ -424,6 +425,76 @@ def test_run_copilot_reports_bounded_timeout(monkeypatch: MonkeyPatch, tmp_path:
         run_copilot(tmp_path, "prompt", None)
 
 
+def test_generate_release_notes_stops_on_exhausted_copilot_quota(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """Report the quota error without retrying or logging the prompt and diff."""
+    function_globals = generate_release_notes.__globals__
+    monkeypatch.setitem(function_globals, "validate_range", lambda *args: None)
+    monkeypatch.setitem(function_globals, "range_has_commits", lambda *args: True)
+    monkeypatch.setitem(function_globals, "require_copilot_token", lambda: None)
+    monkeypatch.setitem(function_globals, "run_skill_check", lambda *args: None)
+    monkeypatch.setitem(function_globals, "build_git_context", lambda *args: "private diff")
+    calls = 0
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        del kwargs
+        calls += 1
+        events = [
+            {"type": "user.message", "data": {"content": "private diff"}},
+            {
+                "type": "session.error",
+                "data": {
+                    "errorType": "quota",
+                    "errorCode": "quota_exceeded",
+                    "statusCode": 402,
+                    "message": "You have exceeded your monthly quota",
+                },
+            },
+            {"type": "result", "exitCode": 1},
+        ]
+        return subprocess.CompletedProcess(
+            command, 1, "\n".join(json.dumps(event) for event in events), ""
+        )
+
+    monkeypatch.setattr(MODULE["subprocess"], "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="quota") as error:
+        generate_release_notes(tmp_path, "v0.1.0", "v0.2.0", DEFAULT_OUTPUT, None)
+
+    assert calls == 1
+    assert "monthly quota" in str(error.value)
+    assert "private diff" not in str(error.value)
+    assert (tmp_path / DEFAULT_OUTPUT).read_text(encoding="utf-8") == ""
+
+
+def test_run_copilot_reports_structured_errors_without_the_prompt(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """Keep useful service diagnostics without dumping the JSONL transcript."""
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        events = [
+            {"type": "user.message", "data": {"content": "private diff"}},
+            {
+                "type": "session.error",
+                "data": {"errorCode": "unauthorized", "message": "Token is not authorized"},
+            },
+        ]
+        return subprocess.CompletedProcess(
+            command, 1, "\n".join(json.dumps(event) for event in events), ""
+        )
+
+    monkeypatch.setattr(MODULE["subprocess"], "run", fake_run)
+
+    with pytest.raises(RuntimeError, match="Token is not authorized") as error:
+        run_copilot(tmp_path, "release prompt", None)
+
+    assert "private diff" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "events, message",
     [
@@ -629,3 +700,109 @@ def test_release_workflows_use_validated_notes_before_publication() -> None:
         assert "--maintenance-only" not in generation
         assert "MAINTENANCE_ONLY" not in steps[generate_index]["env"]
         assert "--notes-file release-notes.md" in steps[publish_index]["run"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="The release jobs run Bash on Ubuntu.")
+@pytest.mark.parametrize(
+    "workflow_name, job_name",
+    [("release.yml", "release"), ("release-notes.yml", "generate-release-notes")],
+)
+@pytest.mark.parametrize("mode", ["reviewed", "invalid", "automatic", "quota"])
+def test_workflow_generates_or_validates_notes_before_release(
+    tmp_path: Path, workflow_name: str, job_name: str, mode: str
+) -> None:
+    """Allow reviewed notes without Copilot while retaining validation and automatic generation."""
+    root = SCRIPT.parents[4]
+    workflow = YAML(typ="safe").load((root / ".github/workflows" / workflow_name).read_text())
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["release_notes"]["type"] == "string"
+    step = next(
+        step
+        for step in workflow["jobs"][job_name]["steps"]
+        if step["name"] == "Generate release notes"
+    )
+    assert step["env"]["RELEASE_NOTES"] == "${{ inputs.release_notes }}"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)
+
+    git("init")
+    git("config", "user.name", "Release Test")
+    git("config", "user.email", "release@example.com")
+    git("config", "commit.gpgsign", "false")
+    product = repo / "product.txt"
+    product.write_text("before\n", encoding="utf-8")
+    git("add", "product.txt")
+    git("commit", "-m", "feat: baseline")
+    git("tag", "v0.1.0")
+    product.write_text("after\n", encoding="utf-8")
+    git("add", "product.txt")
+    git("commit", "-m", "fix: useful change")
+    git("tag", "v0.2.0")
+
+    script = repo / SCRIPT.relative_to(root)
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(SCRIPT, script)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = bin_dir / "uv"
+    uv.write_text('#!/bin/sh\nshift 3\nexec "$TEST_PYTHON" "$@"\n', encoding="utf-8")
+    uv.chmod(0o755)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\n"
+        'if [ "$3" = "skill" ]; then\n'
+        "  printf '%s\\n' 'gh-release-notes'\n"
+        'elif [ "$TEST_QUOTA" = "true" ]; then\n'
+        "  printf '%s\\n' "
+        """'{"type":"session.error","data":{"errorCode":"quota_exceeded","statusCode":402,"""
+        """"message":"You have exceeded your monthly quota"}}'\n"""
+        "  exit 1\n"
+        "else\n"
+        "  printf '%s\\n' "
+        """'{"type":"assistant.message","data":{"phase":"final_answer","""
+        """"content":"## Bug Fixes\\n\\n- Generated notes.\\n","toolRequests":[]}}' """
+        """'{"type":"result","exitCode":0}'\n"""
+        "fi\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    reviewed = "## Bug Fixes\n\n- Fixed $(touch should-not-exist).\n"
+    notes = {"reviewed": reviewed, "invalid": "# Invalid title\n", "automatic": "", "quota": ""}[
+        mode
+    ]
+    env = os.environ.copy()
+    env.pop("GH_TOKEN", None)
+    env["COPILOT_GITHUB_TOKEN"] = "test-token" if mode in {"automatic", "quota"} else ""
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    env["TEST_PYTHON"] = sys.executable
+    env["TEST_QUOTA"] = "true" if mode == "quota" else "false"
+    env["PREVIOUS_TAG"] = "v0.1.0"
+    env["TARGET_TAG"] = "v0.2.0"
+    env["RELEASE_NOTES"] = notes
+
+    result = subprocess.run(
+        ["bash", "-e", "-c", step["run"]],
+        cwd=repo,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    if mode == "invalid":
+        assert result.returncode != 0
+        assert "permitted section headings" in result.stderr
+    elif mode == "quota":
+        assert result.returncode != 0
+        assert "Copilot quota exhausted" in result.stderr
+        assert "::error::" in result.stdout
+        assert "release_notes input" in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        content = (repo / DEFAULT_OUTPUT).read_text(encoding="utf-8")
+        assert content == (
+            reviewed + "\n" if mode == "reviewed" else "## Bug Fixes\n\n- Generated notes.\n"
+        )
+    assert not (repo / "should-not-exist").exists()

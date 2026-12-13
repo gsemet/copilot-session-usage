@@ -57,14 +57,14 @@ copilot-session-usage --agent cli analyze ~/.copilot/session-state/<uuid>
 copilot-session-usage --agent cli analyze /path/to/exported/events.jsonl
 ```
 
-## Combined mode (`--agent all`)
+## Combined mode (`--agent all`, default)
 
-`--agent all` is an explicit, opt-in mode that discovers and aggregates
-sessions from **both** the `vscode` and `cli` providers in one command,
-deduplicated by session UUID. Missing provider roots are ignored, including
-when both roots are absent. It never runs unless you ask for it — every other
-command defaults to `vscode` only, and PATH-based `analyze` always requires a
-single explicit provider.
+`--agent all` is the default mode: it discovers and aggregates sessions from
+**both** the `vscode` and `cli` providers in one command, deduplicated by
+session UUID. Missing provider roots are ignored, including when both roots
+are absent. Narrow to a single provider with `--agent vscode` or `--agent cli`.
+PATH-based `analyze` and `list --dir` auto-detect the provider when
+`--agent all` is active.
 
 ```bash
 # List sessions from VS Code and Copilot CLI/App together

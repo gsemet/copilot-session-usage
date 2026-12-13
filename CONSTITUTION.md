@@ -23,9 +23,9 @@ Python package, usable from automation, and honest about unavailable evidence.
 
 - Public API belongs in `src/copilot_session_usage/api.py`; internal implementation
   belongs under `src/copilot_session_usage/_internal/`.
-- Public API functions retain the optional `agent` parameter used for provider
-  routing. The supported provider values are `vscode`, `cli`, and the explicit
-  combined mode `all`.
+- Public API and CLI commands retain the optional `agent` parameter used for
+  provider routing. The supported provider values are `all` (default, combining
+  `vscode` and `cli` without duplicates), `vscode`, and `cli`.
 - Keep provider discovery separate from parsing, pricing, shaping, and presentation.
 - Do not expose internal modules as public API merely to avoid a proper API change.
 
