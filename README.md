@@ -118,17 +118,16 @@ which model or subagent consumed it, and can I export the evidence?”**
 
 ## Providers
 
-`copilot-session-usage` supports two local session sources, selected explicitly
-with `--agent` (default `vscode`):
+`copilot-session-usage` supports two local session sources, controlled with
+`--agent` (default `all`):
 
-- **`vscode`** (default) — VS Code Copilot Chat debug logs.
-- **`cli`** — Copilot CLI and Copilot App local sessions, stored under
-  `~/.copilot/session-state/<session-id>/events.jsonl`. The macOS Copilot App
-  runs a bundled Copilot CLI runtime and uses the same session-state layout.
-- **`all`** — an explicit, opt-in combined mode that discovers and
-  aggregates sessions from both providers, deduplicated by session UUID.
-  Commands never mix providers unless `--agent all` is passed. Missing
+- **`all`** (default) — combined mode that discovers and aggregates sessions
+  from both VS Code and Copilot CLI/App, deduplicated by session UUID. Missing
   provider roots are ignored, including when both roots are absent.
+- **`vscode`** — VS Code Copilot Chat debug logs only.
+- **`cli`** — Copilot CLI, Copilot App, and VS Code agent-host (`vscode-agent-host`)
+  local sessions, stored under `~/.copilot/session-state/<session-id>/events.jsonl`.
+  The macOS Copilot App and modern VS Code Copilot agent host share this layout.
 
 Both providers feed **one per-call pipeline**: every LLM call becomes a
 normalized record, and all totals, model rows, subagent rows and skill rows are
@@ -225,7 +224,7 @@ copilot-session-usage list --dir /path/to/debug-logs --format table
 - **Multi-model sessions** — correctly handles sessions that call multiple models (e.g. Claude + Kimi)
 - **Threshold-aware pricing** — long-context tier switching (e.g. GPT-5.4 > 272k tokens)
 - **Subagent cost attribution** — tracks `runSubagent` calls and their token usage
-- **VS Code and Copilot CLI/App providers** — `--agent vscode` (default), `--agent cli`, or the opt-in combined `--agent all`
+- **VS Code and Copilot CLI/App providers** — `--agent all` (default, combined), `--agent vscode`, or `--agent cli`
 - **Cross-platform** — macOS, Linux, Windows, WSL2
 - **Three output formats** — `json` (default), `table`, `detailed`
 - **Three detail levels** — `minimal`, `compact`, `full`
@@ -244,7 +243,7 @@ copilot-session-usage list --dir /path/to/debug-logs --format table
 
 ## How it works
 
-### VS Code provider (`--agent vscode`, default)
+### VS Code provider (`--agent vscode`)
 
 `copilot-session-usage` reads VS Code Copilot debug logs stored in
 `~/Library/Application Support/Code/User/workspaceStorage/` (macOS),
@@ -320,7 +319,7 @@ just knowledge-validate
 | `find TITLE` | Find and analyze a session by title (case-insensitive substring match) |
 | `id SESSION_ID` | Analyze a session by exact UUID |
 | `list` | List recent sessions (metadata only by default) |
-| `batch N` | Analyze the N most recent sessions in one pass |
+| `batch [N]` | Analyze the N most recent sessions (or all matching sessions when N is omitted) in one pass |
 | `span` | Emit a compact total, per-model, and per-session report (calls in the window) |
 | `calls` | Export every priced LLM call as JSONL (one object per line) |
 | `skills` | List skills used across sessions with aggregated cost |
@@ -331,9 +330,9 @@ just knowledge-validate
 |--------|-------------|
 | `--name REGEX` | Filter sessions by title/ID regex (case-insensitive) |
 | `--title SUBSTRING` | Filter sessions by title substring (case-insensitive) |
-| `--since DATE` | Only calls at or after DATE (ISO 8601 with timezone); sessions with no in-window call are dropped |
-| `--until DATE` | Only calls at or before DATE (ISO 8601 with timezone) |
-| `--last DURATION` | Rolling call window such as `7d`, `24h`, or `30m` (`span`, `skills`, `calls`) |
+| `--since DATE` | Only calls at or after DATE (ISO 8601, `DD/MM/YYYY`, or a duration like `1month`, `2weeks`, `36h`); sessions with no in-window call are dropped |
+| `--until DATE` | Only calls at or before DATE (same formats as `--since`) |
+| `--last DURATION` | Rolling call window such as `7d`, `24h`, `30m`, `1month`, or `2weeks` (`batch`, `list`, `analyze`, `span`, `skills`, `calls`) |
 | `--workspace PATH` | Only sessions from this workspace folder |
 | `--aggregate` | Aggregate all matching sessions into one summary |
 | `--summary` | Output a cost-efficiency summary |
@@ -350,7 +349,7 @@ just knowledge-validate
 |--------|-------------|
 | `--workspace-storage PATH` | Override workspaceStorage directory (auto-detected by default). Used by `--agent vscode`/`all` |
 | `--session-root PATH` | Override the Copilot CLI/App session-state root (default: `~/.copilot/session-state`). Used by `--agent cli`/`all` |
-| `--agent {vscode,cli,all}` | Provider for session discovery: `vscode` (default), `cli`, or the explicit opt-in combined mode `all` |
+| `--agent {vscode,cli,all}` | Provider for session discovery: `all` (default, VS Code + Copilot CLI/App combined), `vscode`, or `cli` |
 | `--detail {minimal,compact,full}` | Detail level (default: `compact`) |
 | `--format {json,table,detailed}` | Output format (default: `json`) |
 | `--output PATH` | Write output to file instead of stdout |
@@ -484,10 +483,10 @@ sessions = list_sessions(
     until="2026-07-07T00:00:00Z",
 )
 
-# Analyze a Copilot CLI/App session, or discover/aggregate across all
-# providers with the explicit opt-in agent="all"
-cli_result = analyze_session(Path("~/.copilot/session-state/<uuid>"), agent="cli")
-combined = list_sessions(agent="all")
+# Analyze a Copilot CLI/App session (or auto-detect by path), and discover
+# across all providers by default (or narrow with agent="vscode" / agent="cli")
+cli_result = analyze_session(Path("~/.copilot/session-state/<uuid>"))
+combined = list_sessions()
 
 # Normalized per-call records (calls filtered by timestamp)
 calls = list_calls(agent="cli", since="2026-07-01T00:00:00Z")

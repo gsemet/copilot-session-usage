@@ -75,9 +75,17 @@ def test_analyze_session_agent_cli(tmp_path, write_cli_session, mock_pricing):
     assert result["total"]["llm_calls"] == 1
 
 
-def test_analyze_session_agent_all_raises():
-    with pytest.raises(ValueError, match="unknown agent|all"):
-        api.analyze_session(Path("/fake"), agent="all")
+def test_analyze_session_agent_all_autodetects(tmp_path, sample_session_dir, write_cli_session):
+    cli_dir = write_cli_session(tmp_path, "11111111-1111-1111-1111-111111111111")
+    cli_result = api.analyze_session(cli_dir, agent="all", auto_refresh=False)
+    assert cli_result["provider"] == "cli"
+    assert cli_result["total"]["llm_calls"] == 1
+
+    vs_result = api.analyze_session(sample_session_dir, agent="all", auto_refresh=False)
+    assert vs_result["total"]["llm_calls"] == 1
+
+    with pytest.raises(ValueError, match="unknown agent"):
+        api.analyze_session(sample_session_dir, agent="bogus")
 
 
 # ─── list_sessions ────────────────────────────────────────────────────────────
@@ -308,7 +316,7 @@ def test_analyze_latest_not_found(mocker):
     mock_find = mocker.patch("copilot_session_usage._internal.vscode.find_latest_session_dir")
     mock_find.return_value = None
     with pytest.raises(ValueError, match="No session debug logs found"):
-        api.analyze_latest()
+        api.analyze_latest(agent="vscode")
 
 
 def test_analyze_latest_agent_cli(write_cli_session, tmp_path, mocker):
@@ -818,3 +826,85 @@ def test_analysis_makes_no_network_calls(mocker, sample_session_dir, write_cli_s
     runtime_refresh.assert_not_called()
     assert spy.call_count >= 4
     assert all(c.kwargs.get("auto_refresh") is False for c in spy.call_args_list)
+
+
+def test_api_invalid_since_raises_value_error():
+    with pytest.raises(ValueError):
+        api.batch_analyze(1, since="not-a-date")
+
+
+def test_api_batch_analyze_invalid_count_raises():
+    with pytest.raises(ValueError, match="n must be >= 1"):
+        api.batch_analyze(0)
+
+
+def test_api_batch_analyze_optional_n_and_until_not_truncated(tmp_path, mocker):
+    d1 = tmp_path / "s1"
+    d2 = tmp_path / "s2"
+    d1.mkdir()
+    d2.mkdir()
+    for d, ts in ((d1, 2_000_000), (d2, 1_000_000)):
+        (d / "main.jsonl").write_text(
+            json.dumps(
+                {
+                    "ts": ts,
+                    "type": "llm_request",
+                    "attrs": {
+                        "model": "claude-sonnet-4.6",
+                        "inputTokens": 100,
+                        "outputTokens": 10,
+                        "cachedTokens": 0,
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    mocker.patch(
+        "copilot_session_usage._internal.vscode.list_recent_sessions",
+        return_value=[
+            {
+                "session_id": "s1",
+                "title": "Newer",
+                "debug_log_dir": str(d1),
+                "created_ms": 2_000_000,
+            },
+            {
+                "session_id": "s2",
+                "title": "Older",
+                "debug_log_dir": str(d2),
+                "created_ms": 1_000_000,
+            },
+        ],
+    )
+    # n=1 with until before s1 must still find s2 instead of slicing to [s1] first.
+    res = api.batch_analyze(
+        1,
+        workspace_roots=[tmp_path],
+        until="1970-01-01T00:25:00Z",
+        auto_refresh=False,
+    )
+    assert [s["session_id"] for s in res["sessions"]] == ["s2"]
+
+    # n=None returns all matching sessions.
+    res_all = api.batch_analyze(workspace_roots=[tmp_path], auto_refresh=False)
+    assert [s["session_id"] for s in res_all["sessions"]] == ["s1", "s2"]
+
+
+def test_analyze_many_falls_back_when_pool_breaks(mocker, tmp_path):
+    from concurrent.futures.process import BrokenProcessPool
+
+    from copilot_session_usage._internal import core
+
+    sessions = []
+    for i in range(5):
+        d = tmp_path / f"s{i}"
+        d.mkdir()
+        sessions.append({"debug_log_dir": str(d)})
+    mocker.patch.object(core, "_PARALLEL_MIN_BYTES", 0)
+    mocker.patch.object(core, "_can_spawn_pool", return_value=True)
+    pool = mocker.patch("concurrent.futures.ProcessPoolExecutor")
+    pool.return_value.submit.side_effect = BrokenProcessPool()
+    mocker.patch.object(core, "analyze_session_record", side_effect=lambda s, *a: {"id": s})
+    out = core.analyze_many_sessions(sessions, {}, None, None, parallel=True)
+    assert len(out) == 5

@@ -444,5 +444,41 @@ def test_resolve_ws_roots_explicit_not_found(tmp_path):
         vscode.resolve_ws_roots(str(missing))
 
 
+def test_get_sessions_from_workspace_skips_external_proxy_entries(tmp_path):
+    ws_dir = tmp_path / "ws_ext"
+    ws_dir.mkdir()
+    _make_vscdb(
+        ws_dir,
+        {
+            "local": {
+                "sessionId": "11111111-1111-1111-1111-111111111111",
+                "title": "Local VS Code session",
+                "timing": {"created": 1_000_000},
+                "isExternal": False,
+            },
+            "external": {
+                "sessionId": "agent-host-copilotcli:/22222222-2222-2222-2222-222222222222",
+                "title": "External agent host session",
+                "timing": {"created": 2_000_000},
+                "isExternal": True,
+            },
+        },
+    )
+    sessions = vscode.get_sessions_from_workspace(ws_dir, use_cache=False)
+    assert [s["session_id"] for s in sessions] == ["11111111-1111-1111-1111-111111111111"]
+
+
+def test_read_metadata_cache_ignores_stale_schema_version(tmp_path, monkeypatch):
+    cache_file = tmp_path / "workspace-session-metadata.json"
+    cache_file.write_text(
+        json.dumps(
+            {"version": 1, "workspaces": {"ws1": {"state_vscdb_mtime_ns": 1, "sessions": []}}}
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(vscode, "_metadata_cache_path", lambda: cache_file)
+    assert vscode._read_metadata_cache() == {}
+
+
 # Need click import for the exception type check
 import click  # noqa: E402

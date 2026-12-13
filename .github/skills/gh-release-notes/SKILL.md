@@ -79,7 +79,8 @@ The skill includes `scripts/generate_release_notes.py`, a standalone Python scri
 - validates the final Markdown and writes the requested file itself, without
 	depending on the model's file-writing tools;
 - retries generation up to three times with validation feedback, with a five-minute
-	timeout per request, clearing rejected output before each retry;
+	timeout per request, clearing rejected output before each retry; an exhausted
+	Copilot quota stops immediately with an actionable diagnostic;
 - refuses publication after exhausted attempts, never substituting Maintenance
 	for a failed request; and
 - verifies that the requested output file follows the release-note output contract. The

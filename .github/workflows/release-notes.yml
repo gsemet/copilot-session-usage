@@ -7,6 +7,10 @@ on:
         description: "Existing version tag to generate a draft release for"
         required: true
         type: string
+      release_notes:
+        description: "Optional reviewed Markdown release notes (skip Copilot)"
+        required: false
+        type: string
 
 concurrency:
   group: release-notes-${{ github.ref }}
@@ -98,12 +102,24 @@ jobs:
           COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
           PREVIOUS_TAG: ${{ steps.range.outputs.previous_tag }}
           TARGET_TAG: ${{ steps.range.outputs.target_tag }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
-          uv run -- python .github/skills/gh-release-notes/scripts/generate_release_notes.py \
-            --from-ref "$PREVIOUS_TAG" \
-            --to-ref "$TARGET_TAG" \
-            --output release-notes.md
+          if [[ -n "$RELEASE_NOTES" ]]; then
+            printf '%s\n' "$RELEASE_NOTES" > release-notes.md
+            uv run -- python .github/skills/gh-release-notes/scripts/generate_release_notes.py \
+              --from-ref "$PREVIOUS_TAG" \
+              --to-ref "$TARGET_TAG" \
+              --validate release-notes.md
+          else
+            if ! uv run -- python .github/skills/gh-release-notes/scripts/generate_release_notes.py \
+              --from-ref "$PREVIOUS_TAG" \
+              --to-ref "$TARGET_TAG" \
+              --output release-notes.md; then
+              echo "::error::Release notes could not be generated. Check the error above; if the Copilot quota is exhausted, restore credits or rerun with reviewed notes in the release_notes input."
+              exit 1
+            fi
+          fi
 
       - name: Upload generated notes for review
         uses: actions/upload-artifact@v4

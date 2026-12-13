@@ -66,9 +66,10 @@ copilot-session-usage analyze --title "grill-me" --latest --format table
 
 ## Copilot CLI/App session
 
-Copilot CLI and the Copilot App store sessions as event logs under
-`~/.copilot/session-state/<session-uuid>/` on macOS. Select this provider
-explicitly because `vscode` remains the default:
+Copilot CLI, the Copilot App, and the VS Code Copilot agent host store
+sessions as event logs under `~/.copilot/session-state/<session-uuid>/`.
+They are discovered automatically by default (`--agent all`), or you can
+narrow explicitly with `--agent cli`:
 
 ```bash
 # Analyze by UUID

@@ -1,11 +1,12 @@
 """Public Python API for copilot-session-usage.
 
 All functions accept an optional ``agent`` parameter for provider routing.
-Supported values are ``"vscode"`` (default), ``"cli"`` (Copilot CLI /
-Copilot App local sessions), and ``"all"`` — an explicit, opt-in combined
-mode that discovers and aggregates sessions from both providers without
-duplicate identities or silent mixing. Combined mode is never the default:
-callers must ask for it explicitly.
+Supported values are ``"all"`` (default — combines VS Code and Copilot
+CLI/Copilot App sessions without duplicates), ``"vscode"`` (VS Code debug
+logs only), and ``"cli"`` (Copilot CLI / Copilot App local sessions only).
+When ``workspace_roots`` is passed without an explicit ``agent``, routing
+narrows to ``"vscode"`` automatically so single-root overrides stay
+unambiguous.
 """
 
 from __future__ import annotations
@@ -29,6 +30,20 @@ def _check_agent(agent: str, *, allow_all: bool = True) -> None:
         raise ValueError(msg)
 
 
+def _resolve_agent(agent: str | None, *, has_roots: bool = False) -> str:
+    """Resolve an optional ``agent`` argument to a concrete provider choice.
+
+    Defaults to ``"all"`` when no root override is supplied, and narrows to
+    ``"vscode"`` when ``workspace_roots`` is passed without an explicit
+    ``agent``. Explicit ``agent="all"`` is preserved so invalid combinations
+    still raise ``ValueError``.
+    """
+    if agent is None:
+        return "vscode" if has_roots else "all"
+    _check_agent(agent)
+    return agent
+
+
 def _default_roots(agent: str) -> list[Path]:
     """Return default discovery roots for a single provider (``vscode`` or ``cli``)."""
     if agent == "cli":
@@ -44,32 +59,6 @@ def _resolve_auto_refresh(agent: str, auto_refresh: bool | None) -> bool:  # noq
     ``auto_refresh=True`` attempts the daily network refresh.
     """
     return bool(auto_refresh)
-
-
-def _analyze_provider_session(
-    session: dict,
-    pricing: dict,
-    since_ms: int | None = None,
-    until_ms: int | None = None,
-) -> dict | None:
-    """Analyze a session-metadata record produced by either provider's discovery.
-
-    When a call window is given, returns ``None`` for a session with no
-    in-window calls (it is not part of that window's report).
-    """
-    session_dir = Path(session["debug_log_dir"])
-    if session.get("provider") == "cli":
-        result = copilot_cli.analyze_cli_session(
-            session_dir, pricing, since_ms=since_ms, until_ms=until_ms
-        )
-    else:
-        result = core.analyze_session(session_dir, pricing, since_ms=since_ms, until_ms=until_ms)
-    if (since_ms is not None or until_ms is not None) and not (
-        result.get("total", {}).get("llm_calls")
-    ):
-        return None
-    result["title"] = session.get("title") or result.get("title")
-    return result
 
 
 def _list_recent(
@@ -140,7 +129,7 @@ def _list_recent(
 def analyze_session(
     path: Path,
     detail: str = "compact",
-    agent: str = "vscode",
+    agent: str | None = None,
     *,
     auto_refresh: bool | None = None,
     since: str | None = None,
@@ -153,35 +142,37 @@ def analyze_session(
             directory, or a Copilot CLI/App session directory or exported
             ``events.jsonl``).
         detail: ``minimal``, ``compact`` (default), or ``full``.
-        agent: Provider to use, ``vscode`` (default) or ``cli``. ``all`` is
-            not applicable here since a path is inherently provider-specific.
+        agent: Provider to use: ``all`` (default when None, auto-detects
+            ``cli`` vs ``vscode`` from ``path``), ``vscode``, or ``cli``.
         auto_refresh: Attempt the daily runtime pricing refresh before loading
             pricing. Off by default: analysis never touches the network.
-        since: Only count calls at or after this instant (ISO 8601).
-        until: Only count calls at or before this instant (ISO 8601).
+        since: Only count calls at or after this instant (ISO 8601, DD/MM/YYYY or e.g. ``1month``).
+        until: Only count calls at or before this instant (ISO 8601, DD/MM/YYYY or e.g. ``1month``).
 
     Returns:
         Session analysis dict shaped to the requested detail level.
 
     Raises:
-        ValueError: If ``agent`` is ``"all"`` or otherwise unrecognized.
+        ValueError: If ``agent`` is unrecognized or a date bound is invalid.
     """
-    _check_agent(agent, allow_all=False)
-    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(agent, auto_refresh))
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
-    if agent == "cli":
+    resolved_agent = _resolve_agent(agent)
+    target = Path(path)
+    resolved = core.detect_path_provider(target) if resolved_agent == "all" else resolved_agent
+    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(resolved, auto_refresh))
+    since_ms = core.parse_date_bound(since) if since else None
+    until_ms = core.parse_date_bound(until) if until else None
+    if resolved == "cli":
         result = copilot_cli.analyze_cli_session(
-            Path(path), pricing, since_ms=since_ms, until_ms=until_ms
+            target, pricing, since_ms=since_ms, until_ms=until_ms
         )
     else:
-        result = core.analyze_session(Path(path), pricing, since_ms=since_ms, until_ms=until_ms)
+        result = core.analyze_session(target, pricing, since_ms=since_ms, until_ms=until_ms)
     return core.shape_session(result, detail)
 
 
 def list_calls(
     path: Path | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
     *,
     workspace_roots: list[Path] | None = None,
     since: str | None = None,
@@ -202,10 +193,12 @@ def list_calls(
 
     Args:
         path: One session path to export; when omitted, sessions are discovered.
-        agent: ``vscode`` (default), ``cli`` or (discovery only) ``all``.
+        agent: ``all`` (default), ``vscode``, or ``cli``. Auto-detects the
+            provider from ``path`` when ``agent="all"``; narrows to
+            ``"vscode"`` when ``workspace_roots`` is passed without ``agent``.
         workspace_roots: Override discovery roots (not with ``agent="all"``).
-        since: Only calls at or after this instant (ISO 8601).
-        until: Only calls at or before this instant (ISO 8601).
+        since: Only calls at or after this instant (ISO 8601, DD/MM/YYYY or e.g. ``1month``).
+        until: Only calls at or before this instant (ISO 8601, DD/MM/YYYY or e.g. ``1month``).
         name_pattern: Only sessions whose title or ID matches this regex.
         workspace_filter: Only sessions from this workspace folder.
         limit: Maximum sessions to read when discovering.
@@ -214,24 +207,29 @@ def list_calls(
     Returns:
         Calls sorted by ``(ts_ms, session_id)``.
     """
-    _check_agent(agent, allow_all=path is None)
-    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(agent, auto_refresh))
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(resolved_agent, auto_refresh))
+    since_ms = core.parse_date_bound(since) if since else None
+    until_ms = core.parse_date_bound(until) if until else None
 
     if path is not None:
+        target = Path(path)
+        path_agent = (
+            core.detect_path_provider(target) if resolved_agent == "all" else resolved_agent
+        )
         sessions = [
             {
-                "debug_log_dir": str(path),
-                "provider": agent,
-                "session_id": Path(path).name,
+                "debug_log_dir": str(target),
+                "provider": path_agent,
+                "session_id": target.name,
             }
         ]
     else:
+        needs_full_scan = since_ms is not None or until_ms is not None or bool(name_pattern)
         sessions = _list_recent(
-            agent,
+            resolved_agent,
             workspace_roots,
-            limit,
+            sys.maxsize if needs_full_scan else limit,
             None,
             workspace_filter,
             require_logs=True,
@@ -242,30 +240,9 @@ def list_calls(
         if name_pattern:
             sessions = core.filter_sessions_by_name(sessions, name_pattern)
 
-    exported: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        if session.get("provider") == "cli":
-            canonical_id, calls = copilot_cli.collect_cli_calls_with_id(session_dir)
-            session_id = canonical_id
-        else:
-            calls = core.collect_vscode_session_calls(
-                session_dir, core.build_skill_timeline(session_dir)
-            )["calls"]
-            session_id = session.get("session_id") or session_dir.name
-        calls = core.filter_calls_by_window(calls, since_ms, until_ms)
-        exported.extend(
-            core.session_calls_for_export(
-                calls,
-                pricing,
-                session_id=session_id,
-                provider=session.get("provider") or agent,
-            )
-        )
-    exported.sort(key=lambda c: (c["ts_ms"] is None, c["ts_ms"] or 0, c["session_id"] or ""))
-    return exported
+    return core.collect_many_calls(
+        sessions, pricing, since_ms, until_ms, limit=None if path is not None else limit
+    )
 
 
 def iter_calls(*args: object, **kwargs: object) -> Iterator[dict]:
@@ -280,7 +257,7 @@ def list_sessions(
     until: str | None = None,
     name_pattern: str | None = None,
     workspace_filter: str | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
 ) -> list[dict]:
     """List recent sessions (metadata only, no event-log reads).
 
@@ -290,24 +267,24 @@ def list_sessions(
             ``cli``). Auto-detected if None. Not supported with
             ``agent="all"`` — omit it or call per provider instead.
         limit: Maximum sessions to return.
-        since: Only sessions with a call at or after this instant (ISO 8601 with timezone).
-        until: Only sessions with a call at or before this instant (ISO 8601 with timezone).
+        since: Sessions with a call at or after this instant (ISO 8601, DD/MM/YYYY, ``1month``).
+        until: Sessions with a call at or before this instant (ISO 8601, DD/MM/YYYY, ``1month``).
         name_pattern: Only sessions whose title or ID matches this regex.
         workspace_filter: Only sessions from this workspace folder.
-        agent: Provider to use: ``vscode`` (default), ``cli``, or the
-            explicit opt-in combined mode ``all``.
+        agent: Provider to use: ``all`` (default when ``workspace_roots`` is
+            None), ``vscode``, or ``cli``.
 
     Returns:
         List of session metadata dicts, most-recent first.
     """
-    _check_agent(agent)
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    since_ms = core.parse_date_bound(since) if since else None
+    until_ms = core.parse_date_bound(until) if until else None
     windowed = since_ms is not None or until_ms is not None
     sessions = _list_recent(
-        agent,
+        resolved_agent,
         workspace_roots,
-        sys.maxsize if windowed else limit,
+        sys.maxsize if (windowed or name_pattern) else limit,
         None,
         workspace_filter,
         active_since_ms=since_ms,
@@ -330,7 +307,7 @@ def list_sessions(
 def find_sessions_by_title(
     title: str,
     workspace_roots: list[Path] | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
 ) -> list[dict]:
     """Fuzzy-match sessions by title substring.
 
@@ -338,13 +315,14 @@ def find_sessions_by_title(
         title: Substring to search for (case-insensitive).
         workspace_roots: Override discovery roots. Not supported with
             ``agent="all"``.
-        agent: Provider to use: ``vscode`` (default), ``cli``, or ``all``.
+        agent: Provider to use: ``all`` (default when ``workspace_roots`` is
+            None), ``vscode``, or ``cli``.
 
     Returns:
         Matching session metadata dicts, most-recent first.
     """
-    _check_agent(agent)
-    if agent == "all":
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    if resolved_agent == "all":
         if workspace_roots is not None:
             msg = "workspace_roots override is not supported with agent='all'."
             raise ValueError(msg)
@@ -358,8 +336,8 @@ def find_sessions_by_title(
         )
         return core.merge_provider_sessions([vscode_matches, cli_matches])
 
-    roots = workspace_roots if workspace_roots is not None else _default_roots(agent)
-    if agent == "cli":
+    roots = workspace_roots if workspace_roots is not None else _default_roots(resolved_agent)
+    if resolved_agent == "cli":
         matches = copilot_cli.find_sessions_by_title(title, roots)
         for s in matches:
             s.setdefault("provider", "cli")
@@ -373,7 +351,7 @@ def find_sessions_by_title(
 def find_session_by_id(
     session_id: str,
     workspace_roots: list[Path] | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
     *,
     auto_refresh: bool | None = None,
 ) -> dict | None:
@@ -383,18 +361,19 @@ def find_session_by_id(
         session_id: The session UUID.
         workspace_roots: Override discovery roots. Not supported with
             ``agent="all"``.
-        agent: Provider to use: ``vscode`` (default), ``cli``, or ``all``
-            (searches ``vscode`` first, then ``cli``).
+        agent: Provider to use: ``all`` (default when ``workspace_roots`` is
+            None; searches ``vscode`` first, then ``cli``), ``vscode``, or
+            ``cli``.
         auto_refresh: Attempt the daily runtime pricing refresh before loading
             pricing. Off by default: analysis never touches the network.
 
     Returns:
         Session analysis dict, or None if not found.
     """
-    _check_agent(agent)
-    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(agent, auto_refresh))
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(resolved_agent, auto_refresh))
 
-    if agent == "all":
+    if resolved_agent == "all":
         if workspace_roots is not None:
             msg = "workspace_roots override is not supported with agent='all'."
             raise ValueError(msg)
@@ -412,8 +391,8 @@ def find_session_by_id(
             return None
         return copilot_cli.analyze_cli_session(cli_dir, pricing)
 
-    roots = workspace_roots if workspace_roots is not None else _default_roots(agent)
-    if agent == "cli":
+    roots = workspace_roots if workspace_roots is not None else _default_roots(resolved_agent)
+    if resolved_agent == "cli":
         session_dir = copilot_cli.find_session_dir_by_id(session_id, roots)
         if session_dir is None:
             return None
@@ -432,7 +411,7 @@ def analyze_latest(
     workspace_roots: list[Path] | None = None,
     detail: str = "compact",
     workspace_filter: str | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
     *,
     auto_refresh: bool | None = None,
 ) -> dict:
@@ -443,8 +422,9 @@ def analyze_latest(
             ``agent="all"``.
         detail: ``minimal``, ``compact`` (default), or ``full``.
         workspace_filter: Only sessions from this workspace folder.
-        agent: Provider to use: ``vscode`` (default), ``cli``, or ``all``
-            (picks whichever provider's latest session is most recent).
+        agent: Provider to use: ``all`` (default when ``workspace_roots`` is
+            None; picks whichever provider's latest session is most recent),
+            ``vscode``, or ``cli``.
         auto_refresh: Attempt the daily runtime pricing refresh before loading
             pricing. Off by default: analysis never touches the network.
 
@@ -455,10 +435,10 @@ def analyze_latest(
         ValueError: If no sessions are found, or an unsupported combination
             of ``agent``/``workspace_roots`` is requested.
     """
-    _check_agent(agent)
-    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(agent, auto_refresh))
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(resolved_agent, auto_refresh))
 
-    if agent == "all":
+    if resolved_agent == "all":
         if workspace_roots is not None:
             msg = "workspace_roots override is not supported with agent='all'."
             raise ValueError(msg)
@@ -478,8 +458,8 @@ def analyze_latest(
             result["title"] = meta.get("title") if meta else result.get("title")
         return core.shape_session(result, detail)
 
-    roots = workspace_roots if workspace_roots is not None else _default_roots(agent)
-    if agent == "cli":
+    roots = workspace_roots if workspace_roots is not None else _default_roots(resolved_agent)
+    if resolved_agent == "cli":
         session_dir = copilot_cli.find_latest_session_dir(roots, workspace_filter=workspace_filter)
         if session_dir is None:
             raise ValueError("No Copilot CLI/App sessions found in session-state root(s).")
@@ -497,43 +477,49 @@ def analyze_latest(
 
 
 def batch_analyze(
-    n: int,
+    n: int | None = None,
     workspace_roots: list[Path] | None = None,
     detail: str = "compact",
     since: str | None = None,
     workspace_filter: str | None = None,
-    agent: str = "vscode",
+    agent: str | None = None,
     *,
     auto_refresh: bool | None = None,
     until: str | None = None,
 ) -> dict:
-    """Analyze the N most recent sessions.
+    """Analyze the N most recent sessions (or every matching session when ``n`` is None).
 
     Args:
-        n: Number of sessions to analyze.
+        n: Maximum number of sessions to analyze, or ``None`` for all matching.
         workspace_roots: Override discovery roots. Not supported with
             ``agent="all"``.
         detail: ``minimal``, ``compact`` (default), or ``full``.
-        since: Only count calls at or after this instant (ISO 8601). Sessions
+        since: Only calls at or after (ISO 8601, DD/MM/YYYY, ``1month``). Sessions
             with no call in the window are omitted.
         workspace_filter: Only sessions from this workspace folder.
-        agent: Provider to use: ``vscode`` (default), ``cli``, or the
-            explicit opt-in combined mode ``all``.
+        agent: Provider to use: ``all`` (default when ``workspace_roots`` is
+            None), ``vscode``, or ``cli``.
         auto_refresh: Attempt the daily runtime pricing refresh before loading
             pricing. Off by default: analysis never touches the network.
-        until: Only count calls at or before this instant (ISO 8601).
+        until: Only count calls at or before this instant (ISO 8601, DD/MM/YYYY or e.g. ``1month``).
 
     Returns:
         Dict with ``schema_version``, ``summary`` (aggregate) and ``sessions``
         (per-session list).
     """
-    _check_agent(agent)
-    since_ms = core.parse_since_to_ms(since) if since else None
-    until_ms = core.parse_since_to_ms(until) if until else None
+    if n is not None and n < 1:
+        msg = "n must be >= 1"
+        raise ValueError(msg)
+    resolved_agent = _resolve_agent(agent, has_roots=workspace_roots is not None)
+    since_ms = core.parse_date_bound(since) if since else None
+    until_ms = core.parse_date_bound(until) if until else None
+    discover_limit = (
+        sys.maxsize if (n is None or since_ms is not None or until_ms is not None) else n
+    )
     sessions = _list_recent(
-        agent,
+        resolved_agent,
         workspace_roots,
-        n,
+        discover_limit,
         None,
         workspace_filter,
         require_logs=True,
@@ -541,15 +527,8 @@ def batch_analyze(
     )
     if until_ms is not None:
         sessions = [s for s in sessions if (s.get("created_ms") or 0) <= until_ms]
-    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(agent, auto_refresh))
-    results: list[dict] = []
-    for session in sessions:
-        session_dir = Path(session["debug_log_dir"])
-        if not session_dir.exists():
-            continue
-        result = _analyze_provider_session(session, pricing, since_ms, until_ms)
-        if result is not None:
-            results.append(result)
+    pricing = core.load_pricing(auto_refresh=_resolve_auto_refresh(resolved_agent, auto_refresh))
+    results = core.analyze_many_sessions(sessions, pricing, since_ms, until_ms, limit=n)
     return core.shape_batch(results, detail)
 
 

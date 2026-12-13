@@ -17,8 +17,8 @@ not as an environment variable. Extract the session UUID from the last path comp
 pass it to the CLI with `--session-id`.
 
 Beware of `latest` session ID when several sessions are running in parallel.
-The default provider is `vscode`; select Copilot CLI/App sessions explicitly
-with `--agent cli`.
+The default provider is `all` (VS Code + Copilot CLI/App combined); narrow
+explicitly with `--agent vscode` or `--agent cli`.
 
 ## When to use
 
@@ -407,7 +407,7 @@ Analysis never refreshes pricing over the network; use `copilot-session-usage pr
 |----------|--------|-------|
 | VS Code  | ✅ Supported | Auto-detects platform-specific `workspaceStorage` roots |
 | CLI/App  | ✅ Supported | Auto-detects `~/.copilot/session-state/` and accepts explicit session paths |
-| Both    | ✅ Supported | Explicit opt-in combined discovery and aggregation mode |
+| Both    | ✅ Supported | Default combined discovery and aggregation mode (`--agent all`) |
 
 ## Output Formats
 

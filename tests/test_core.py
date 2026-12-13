@@ -2405,3 +2405,81 @@ def test_render_skills_aggregate():
     text = core.render_skills_aggregate(data)
     assert "/a" in text
     assert "$0.3000" in text
+
+
+def test_parse_date_bound_relative_and_formats():
+    now = 1_800_000_000_000
+    day = 86_400_000
+    assert core.parse_date_bound("1month", now_ms=now) == now - 30 * day
+    assert core.parse_date_bound("2 weeks", now_ms=now) == now - 14 * day
+    assert core.parse_date_bound("36h", now_ms=now) == now - 36 * 3_600_000
+    assert core.parse_date_bound("7d ago", now_ms=now) == now - 7 * day
+    assert core.parse_date_bound("01/12/2026") == core.parse_date_bound("2026-12-01")
+
+
+def test_parse_date_bound_rejects_garbage():
+    for bad in ("foo", "3parsecs", "32/13/2026", "", "5m", "1M", "99999999999d"):
+        with pytest.raises(ValueError):
+            core.parse_date_bound(bad)
+
+
+def test_parse_last_window_supports_extended_units():
+    now = 1_800_000_000_000
+    day = 86_400_000
+    assert core.parse_last_window_to_ms("30m", now_ms=now) == now - 30 * 60_000
+    assert core.parse_last_window_to_ms("1month", now_ms=now) == now - 30 * day
+    assert core.parse_last_window_to_ms("2weeks", now_ms=now) == now - 14 * day
+    assert core.parse_last_window_to_ms("36h", now_ms=now) == now - 36 * 3_600_000
+    assert core.parse_last_window_to_ms("1year", now_ms=now) == now - 365 * day
+    assert core.parse_last_window_to_ms("99999999999d", now_ms=now) is None
+    assert core.parse_last_window_to_ms("nonsense", now_ms=now) is None
+
+
+def test_detect_path_and_dir_provider(tmp_path, write_cli_session):
+    cli_root = tmp_path / "cli-root"
+    cli_root.mkdir()
+    cli_dir = write_cli_session(cli_root, "11111111-1111-1111-1111-111111111111")
+    vs_dir = tmp_path / "vs-session"
+    vs_dir.mkdir()
+    (vs_dir / "main.jsonl").write_text('{"ts": 1, "type": "llm_request"}\n', encoding="utf-8")
+
+    assert core.detect_path_provider(cli_dir) == "cli"
+    assert core.detect_path_provider(cli_dir / "events.jsonl") == "cli"
+    assert core.detect_path_provider(vs_dir) == "vscode"
+    assert core.detect_dir_provider(cli_root) == "cli"
+    assert core.detect_dir_provider(tmp_path / "vs-session") == "vscode"
+
+
+def test_collect_many_calls_falls_back_when_pool_breaks(mocker, tmp_path):
+    from concurrent.futures.process import BrokenProcessPool
+
+    sessions = []
+    for i in range(5):
+        d = tmp_path / f"s{i}"
+        d.mkdir()
+        sessions.append({"debug_log_dir": str(d), "provider": "vscode", "session_id": f"s{i}"})
+    mocker.patch.object(core, "_PARALLEL_MIN_BYTES", 0)
+    mocker.patch.object(core, "_can_spawn_pool", return_value=True)
+    pool = mocker.patch("concurrent.futures.ProcessPoolExecutor")
+    pool.return_value.submit.side_effect = BrokenProcessPool()
+    mocker.patch.object(
+        core,
+        "collect_session_calls_record",
+        side_effect=lambda s, *a: [{"ts_ms": 1, "session_id": s["session_id"]}],
+    )
+    out = core.collect_many_calls(sessions, {}, None, None, parallel=True)
+    assert len(out) == 5
+
+
+def test_analyze_many_stays_serial_by_default_for_api_safety(mocker, tmp_path):
+    sessions = []
+    for i in range(5):
+        d = tmp_path / f"s{i}"
+        d.mkdir()
+        sessions.append({"debug_log_dir": str(d)})
+    mocker.patch.object(core, "_PARALLEL_MIN_BYTES", 0)
+    pool = mocker.patch("concurrent.futures.ProcessPoolExecutor")
+    mocker.patch.object(core, "analyze_session_record", side_effect=lambda s, *a: {"id": s})
+    out = core.analyze_many_sessions(sessions, {}, None, None)
+    assert len(out) == 5
+    pool.assert_not_called()

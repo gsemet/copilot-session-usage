@@ -1,8 +1,9 @@
 # How Cost Estimation Works
 
 `copilot-session-usage` estimates session costs from local VS Code Copilot
-debug logs (`--agent vscode`, the default) or local Copilot CLI/Copilot App
-session logs (`--agent cli`). This page explains each step for both.
+debug logs (`--agent vscode`) and local Copilot CLI/Copilot App session logs
+(`--agent cli`), combined by default under `--agent all`. This page explains
+each step for both.
 
 Both providers feed **one per-call pipeline**: each provider turns its logs
 into a list of normalized call records (one per billed LLM call), and every

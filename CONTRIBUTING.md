@@ -63,8 +63,9 @@ just docs-serve
 	prose, tool output, or telemetry. The Python wrapper validates and writes the
 	file itself; model-side file editing is not required. The CLI must support
 	final-answer phases and terminal result events. Generation retries up to three
-	times with a five-minute timeout per request. Exhausted
-	attempts block publication rather than inventing maintenance notes. The validator
+	times with a five-minute timeout per request, but stops immediately if the
+	Copilot account's quota is exhausted. Exhausted attempts block publication
+	rather than inventing maintenance notes. The validator
 	rejects empty sections, mixed Maintenance output, bare URLs, exact duplicate
 	bullets, and commentary outside the release sections. It does not create a
 	version/changelog commit.
@@ -75,9 +76,24 @@ just docs-serve
 	workflow. Draft releases are not published to PyPI until the **Publish existing
 	tag to PyPI** workflow is run manually.
 
-The workflow requires a repository secret named `COPILOT_GITHUB_TOKEN`. It must be
-a fine-grained token with the **Copilot Requests** permission. The normal Actions
-`GITHUB_TOKEN` is used for repository writes and GitHub Release creation.
+Automatic generation requires a repository secret named `COPILOT_GITHUB_TOKEN`.
+It must be a fine-grained token with the **Copilot Requests** permission. Reviewed
+notes supplied manually do not require this secret. The normal Actions `GITHUB_TOKEN`
+is used for repository writes and GitHub Release creation.
+
+If Copilot is unavailable or its quota is exhausted, review and write the release
+notes manually against the exact release range. Then pass the Markdown file to the
+workflow; this skips Copilot but still validates the range and note format before
+creating the tag or release:
+
+```bash
+gh workflow run release.yml --ref main -F release_notes=@release-notes.md
+```
+
+The format validator cannot verify that manually written notes accurately describe
+the release or link to the right documentation; review those details before running
+the workflow. The manual release-note recovery workflow also accepts
+`-F release_notes=@release-notes.md` along with its required `tag` input.
 
 The **Generate release notes (manual)** workflow remains available when notes need
 to be regenerated for an existing tag without creating a new release. The

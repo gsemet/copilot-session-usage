@@ -25,6 +25,7 @@ from platformdirs import user_cache_dir
 # ─── Workspace DB cache ─────────────────────────────────────────────────────
 
 _METADATA_CACHE_FILENAME = "workspace-session-metadata.json"
+_METADATA_CACHE_VERSION = 2
 _WS_DB_CACHE: dict[str, tuple[int, list[dict]]] = {}
 
 
@@ -39,7 +40,9 @@ def _read_metadata_cache() -> dict[str, dict[str, Any]]:
         payload = json.loads(_metadata_cache_path().read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    entries = payload.get("workspaces") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or payload.get("version") != _METADATA_CACHE_VERSION:
+        return {}
+    entries = payload.get("workspaces")
     return entries if isinstance(entries, dict) else {}
 
 
@@ -57,7 +60,11 @@ def _write_metadata_cache(entries: dict[str, dict[str, Any]]) -> None:
             delete=False,
         ) as temporary:
             temporary_path = Path(temporary.name)
-            json.dump({"version": 1, "workspaces": entries}, temporary, separators=(",", ":"))
+            json.dump(
+                {"version": _METADATA_CACHE_VERSION, "workspaces": entries},
+                temporary,
+                separators=(",", ":"),
+            )
         os.replace(temporary_path, path)
         temporary_path = None
     except OSError:
@@ -255,6 +262,8 @@ def get_sessions_from_workspace(ws_dir: Path, use_cache: bool = True) -> list[di
     workspace_folder = _get_workspace_folder(ws_dir)
     sessions = []
     for v in data.get("entries", {}).values():
+        if v.get("isExternal"):
+            continue
         session_id = v.get("sessionId", "")
         if not session_id:
             continue
