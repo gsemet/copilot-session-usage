@@ -141,9 +141,9 @@ wrong. Use `span`, `calls` and the `reconciliation` block instead:
   (`snapshot_usd`, `snapshot_delta_usd`), never for totals.
 - **Utility models are free** on the VS Code path and excluded from totals.
 - **The long-context tier is chosen per call** from that call's input size.
-- **Auto model selection is discounted**: CLI/App Auto calls (marked `isAuto`,
-  or billed at 70 % of the table input rate) are estimated 30 % below the table
-  (`reconciliation.auto_calls`).
+- **Billed discounts are read, not hardcoded**: when a CLI/App call's billed
+  input rate is below the table rate (e.g. the Auto model promotion), its token
+  estimate uses the same ratio and it counts in `reconciliation.auto_calls`.
 - **1-hour cache writes** (`cache_write_1h` in the billing details) cost twice
   the input rate.
 - **BYOK/custom-endpoint calls billed at zero are not Copilot costs**: they are

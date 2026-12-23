@@ -62,8 +62,8 @@ copilot-session-usage --agent all calls --last 7d --output calls.jsonl
 One JSON object per line, with `session_id`, `provider`, `ts`, `model`,
 `input_tokens`, `cached_tokens`, `cache_write_tokens`, `uncached_input_tokens`,
 `output_tokens`, `estimated_usd`, `cost_source`, `kind` and more. CLI/App
-calls also report `cache_write_1h_tokens`, `auto` (routed by the Auto model
-picker) and `external_billing` (BYOK or custom endpoint, not estimated). Use it
+calls also report `cache_write_1h_tokens`, `auto` (marked `isAuto` or billed
+below the table rate) and `external_billing` (BYOK or custom endpoint, not estimated). Use it
 instead of parsing the raw logs.
 
 ## Use with the Python API

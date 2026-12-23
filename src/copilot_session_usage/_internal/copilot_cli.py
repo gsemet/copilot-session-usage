@@ -206,8 +206,8 @@ def _cache_write_1h_tokens(copilot_usage: dict[str, Any]) -> int | None:
 def _billed_input_per_m(copilot_usage: dict[str, Any]) -> float | None:
     """Return the billed USD per million fresh input tokens from ``tokenDetails``.
 
-    Recent Copilot App/CLI versions no longer write ``isAuto``; the billed
-    per-token rate is what reveals the auto model selection discount.
+    Compared with the price table, it reveals any discount applied to the
+    call (such as Auto model selection), whether or not ``isAuto`` is logged.
     """
     details = copilot_usage.get("tokenDetails")
     if not isinstance(details, list):
