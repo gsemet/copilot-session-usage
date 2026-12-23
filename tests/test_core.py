@@ -416,7 +416,7 @@ def test_load_custom_pricing_reads_yaml(tmp_path):
     ref_dir.mkdir()
     custom_yaml = ref_dir / "custom-models-pricing.yml"
     custom_yaml.write_text(
-        "- model: 'Kimi-K2.6-azure'\n"
+        "- model: 'my-custom-model'\n"
         "  provider: custom\n"
         "  input: $0.15\n"
         "  cached_input: $0.015\n"
@@ -425,8 +425,8 @@ def test_load_custom_pricing_reads_yaml(tmp_path):
     )
     models = core._load_custom_pricing(ref_dir)
     assert models is not None
-    assert "Kimi-K2.6-azure" in models
-    tier = models["Kimi-K2.6-azure"][0]
+    assert "my-custom-model" in models
+    tier = models["my-custom-model"][0]
     assert tier["input_per_m"] == 0.15
     assert tier["output_per_m"] == 0.60
     assert tier["cache_per_m"] == 0.015
@@ -460,7 +460,7 @@ def test_load_pricing_merges_custom_models(tmp_path):
     )
     custom_yaml = ref_dir / "custom-models-pricing.yml"
     custom_yaml.write_text(
-        "- model: 'Kimi-K2.6-azure'\n"
+        "- model: 'my-custom-model'\n"
         "  provider: custom\n"
         "  input: $0.00\n"
         "  cached_input: $0.00\n"
@@ -470,8 +470,8 @@ def test_load_pricing_merges_custom_models(tmp_path):
     pricing = core.load_pricing(ref_dir)
     models = pricing.get("models", {})
     assert "gpt-5-mini" in models
-    assert "Kimi-K2.6-azure" in models
-    assert models["Kimi-K2.6-azure"][0]["input_per_m"] == 0.0
+    assert "my-custom-model" in models
+    assert models["my-custom-model"][0]["input_per_m"] == 0.0
 
 
 def test_custom_model_not_flagged_as_fallback():
@@ -480,7 +480,7 @@ def test_custom_model_not_flagged_as_fallback():
             "claude-sonnet-4.6": [
                 {"input_per_m": 0.30, "output_per_m": 1.50, "cache_per_m": 0.030, "tier": "Default"}
             ],
-            "Kimi-K2.6-azure": [
+            "my-custom-model": [
                 {"input_per_m": 0.00, "output_per_m": 0.00, "cache_per_m": 0.00, "tier": "Default"}
             ],
             "default": [
@@ -488,7 +488,7 @@ def test_custom_model_not_flagged_as_fallback():
             ],
         }
     }
-    assert core.model_uses_fallback_pricing("Kimi-K2.6-azure", pricing) is False
+    assert core.model_uses_fallback_pricing("my-custom-model", pricing) is False
 
 
 # ─── Per-model cost helpers ───────────────────────────────────────────────────
@@ -516,19 +516,19 @@ def test_summarize_calls_single_model_cost():
 def test_summarize_calls_multi_model_priced_per_model():
     calls = [
         _call("claude-sonnet-4.6", 1_887_586, 47_184, 1_386_477),
-        _call("Kimi-K2.6-azure", 6_168, 1_862),
+        _call("my-custom-model", 6_168, 1_862),
     ]
     pricing = {
         "models": {
             **PRICING["models"],
-            "Kimi-K2.6-azure": [
+            "my-custom-model": [
                 {"input_per_m": 0.15, "output_per_m": 0.60, "cache_per_m": 0.015, "tier": "Default"}
             ],
         }
     }
     summary = core.summarize_calls(calls, pricing)
     wrong_cost = core.estimate_cost(
-        1_887_586 + 6_168, 47_184 + 1_862, 1_386_477, "Kimi-K2.6-azure", pricing
+        1_887_586 + 6_168, 47_184 + 1_862, 1_386_477, "my-custom-model", pricing
     )
     assert summary["total"]["estimated_usd"] > wrong_cost * 1.5
     assert abs(summary["total"]["estimated_usd"] - 0.265) < 0.005
@@ -539,7 +539,7 @@ def test_summarize_calls_multi_model_priced_per_model():
 
 def test_dominant_model_by_input_tokens():
     priced = core.price_calls(
-        [_call("claude-sonnet-4.6", 1_000_000, 0), _call("Kimi-K2.6-azure", 6_000, 0)], PRICING
+        [_call("claude-sonnet-4.6", 1_000_000, 0), _call("my-custom-model", 6_000, 0)], PRICING
     )
     assert core._dominant_model(priced) == "claude-sonnet-4.6"
 
@@ -845,14 +845,14 @@ def test_parse_vscode_calls_multi_model(tmp_path):
         + "\n"
         + _make_llm_event("claude-sonnet-4.6", 800, 30, ts=2000)
         + "\n"
-        + _make_llm_event("Kimi-K2.6-azure", 50, 5, ts=3000)
+        + _make_llm_event("my-custom-model", 50, 5, ts=3000)
         + "\n",
         encoding="utf-8",
     )
     calls = _parse(f)["calls"]
     assert len(calls) == 3
     assert sum(c["input"] for c in calls) == 1850
-    assert {c["model"] for c in calls} == {"claude-sonnet-4.6", "Kimi-K2.6-azure"}
+    assert {c["model"] for c in calls} == {"claude-sonnet-4.6", "my-custom-model"}
     assert sum(c["input"] for c in calls if c["model"] == "claude-sonnet-4.6") == 1800
 
 
@@ -1054,7 +1054,7 @@ def test_analyze_session_multi_model_correct_cost(tmp_path):
             "claude-sonnet-4.6": [
                 {"input_per_m": 0.30, "output_per_m": 1.50, "cache_per_m": 0.030, "tier": "Default"}
             ],
-            "Kimi-K2.6-azure": [
+            "my-custom-model": [
                 {"input_per_m": 0.15, "output_per_m": 0.60, "cache_per_m": 0.015, "tier": "Default"}
             ],
             "default": [
@@ -1067,7 +1067,7 @@ def test_analyze_session_multi_model_correct_cost(tmp_path):
         {
             "main.jsonl": [
                 _make_llm_event("claude-sonnet-4.6", 1_887_586, 47_184, 1_386_477, ts=1_000_000),
-                _make_llm_event("Kimi-K2.6-azure", 6_168, 1_862, 0, ts=2_000_000),
+                _make_llm_event("my-custom-model", 6_168, 1_862, 0, ts=2_000_000),
             ]
         },
     )
@@ -1076,10 +1076,10 @@ def test_analyze_session_multi_model_correct_cost(tmp_path):
     assert len(result["model_breakdown"]) == 2
     breakdown_models = {b["model"] for b in result["model_breakdown"]}
     assert "claude-sonnet-4.6" in breakdown_models
-    assert "Kimi-K2.6-azure" in breakdown_models
+    assert "my-custom-model" in breakdown_models
     sonnet = next(b for b in result["model_breakdown"] if b["model"] == "claude-sonnet-4.6")
-    kimi = next(b for b in result["model_breakdown"] if b["model"] == "Kimi-K2.6-azure")
-    assert sonnet["estimated_usd"] > kimi["estimated_usd"] * 50
+    custom = next(b for b in result["model_breakdown"] if b["model"] == "my-custom-model")
+    assert sonnet["estimated_usd"] > custom["estimated_usd"] * 50
 
 
 def test_analyze_session_models_ordered_by_cost_not_alphabetically(tmp_path):
@@ -1088,7 +1088,7 @@ def test_analyze_session_models_ordered_by_cost_not_alphabetically(tmp_path):
             "claude-sonnet-4.6": [
                 {"input_per_m": 0.30, "output_per_m": 1.50, "cache_per_m": 0.030, "tier": "Default"}
             ],
-            "Kimi-K2.6-azure": [
+            "my-custom-model": [
                 {"input_per_m": 0.15, "output_per_m": 0.60, "cache_per_m": 0.015, "tier": "Default"}
             ],
             "default": [
@@ -1101,7 +1101,7 @@ def test_analyze_session_models_ordered_by_cost_not_alphabetically(tmp_path):
         {
             "main.jsonl": [
                 _make_llm_event("claude-sonnet-4.6", 1_887_586, 47_184, 1_386_477, ts=1_000_000),
-                _make_llm_event("Kimi-K2.6-azure", 6_168, 1_862, 0, ts=2_000_000),
+                _make_llm_event("my-custom-model", 6_168, 1_862, 0, ts=2_000_000),
             ]
         },
     )
@@ -1211,7 +1211,7 @@ def full_session_result():
         "ended_at": "2026-07-01T12:10:00Z",
         "duration_seconds": 600,
         "active_duration_seconds": 300,
-        "models": ["claude-sonnet-4.6", "Kimi-K2.6-azure"],
+        "models": ["claude-sonnet-4.6", "my-custom-model"],
         "fallback_pricing_models": [],
         "model_breakdown": [
             {
@@ -1226,7 +1226,7 @@ def full_session_result():
                 "cost_source": "billed",
             },
             {
-                "model": "Kimi-K2.6-azure",
+                "model": "my-custom-model",
                 "input_tokens": 200,
                 "cached_tokens": 100,
                 "cache_write_tokens": None,
@@ -1824,7 +1824,7 @@ def test_compute_efficiency_summary(full_session_result):
     assert summary["estimated_usd"] == 0.42
     assert summary["cost_source"] == "mixed"
     assert not {"total_tokens", "cost_per_1m_tokens"} & set(summary)
-    assert [m["model"] for m in summary["model_split"]] == ["claude-sonnet-4.6", "Kimi-K2.6-azure"]
+    assert [m["model"] for m in summary["model_split"]] == ["claude-sonnet-4.6", "my-custom-model"]
     assert not {"split_ratio", "cost_per_1m_input_tokens"} & set(summary["model_split"][0])
 
 

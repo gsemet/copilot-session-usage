@@ -421,11 +421,12 @@ For Copilot-plan models (Claude, GPT, etc.), the tool reads
 `copilotUsageNanoAiu` — VS Code's own per-call cost field — directly from the
 JSONL, so the session total matches the VS Code AIC panel at **0% error**.
 
-For Azure-hosted models billed outside the Copilot plan (`Kimi-K2.6-azure` is
-the current example), `copilotUsageNanoAiu` is absent. The tool falls back to
-token-based pricing using rates in `custom-models-pricing.yml`. These models
-are billed through Azure separately; setting their prices to `$0.00` in
-`custom-models-pricing.yml` correctly reflects that they do not consume AIC.
+For models billed outside the Copilot plan (BYOK or custom endpoints), the
+Copilot CLI and App record a zero billed cost; the tool keeps that zero and
+reports these calls as not estimated in the reconciliation. VS Code logs carry
+no billed cost for them, so unknown models fall back to the generic default
+rate and are listed in `fallback_pricing_models`. Add them to
+`custom-models-pricing.yml` (for example at `$0.00`) to price them explicitly.
 
 ### Why the LLM-call count differs by 1 from the panel
 

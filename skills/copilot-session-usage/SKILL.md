@@ -408,7 +408,7 @@ Pricing data is bundled withing the copilot-session-usage package in `src/copilo
 
 - `models-and-pricing.yml` — Standard model pricing (a fallback only; billed nanoAIU takes precedence)
 - `models-and-pricing.lock` — Lock file for reproducibility
-- `custom-models-pricing.yml` — Custom / organization-specific pricing
+- `custom-models-pricing.yml` — Custom model pricing overrides (ships empty; zero-billed BYOK/custom calls are detected automatically)
 
 Analysis never refreshes pricing over the network; use `copilot-session-usage pricing refresh`.
 

@@ -97,8 +97,8 @@ A single `.jsonl` file (including `main.jsonl`) can contain calls from
 
 **Observed real-world case:** "Create get-session-costs skill" session —
 `main.jsonl` had 22 calls on `claude-sonnet-4.6` (1.89M tokens) and 1 call
-on `Kimi-K2.6-azure` (6k tokens). Alphabetical sort places `Kimi` before
-`claude`, so a naive implementation priced all tokens at Kimi's cheap rate:
+on `My-Custom-Model` (6k tokens). Alphabetical sort places `My-Custom-Model` before
+`claude`, so a naive implementation priced all tokens at the custom model's cheap rate:
 reported **$0.127** vs. true **$0.265** — a **2× underestimate**.
 
 **Correct approach:** build per-model token buckets inside the JSONL parser
