@@ -223,4 +223,7 @@ is priced from the table using its exact `cacheWriteTokens`. See
 Override any model's price by editing
 `src/copilot_session_usage/data/custom-models-pricing.yml`. Entries in
 this file take precedence over the main table. Custom pricing is intentionally
-bundled-only and is not downloaded into the user runtime cache.
+bundled-only and is not downloaded into the user runtime cache. The bundled
+file ships empty: the package hardcodes no organization-specific model. From
+Python, pass `ref_dir` to `load_pricing()` to use a directory with your own
+`models-and-pricing.yml` and `custom-models-pricing.yml`.

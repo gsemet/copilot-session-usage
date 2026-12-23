@@ -41,7 +41,7 @@ and `core.shape_batch()` apply the `--detail` levels described in `SKILL.md`.
 
 An earlier naive implementation picked a single "dominant model" per file
 (often by alphabetical sort) and priced the whole file at that model's rate.
-Because uppercase model names (`Kimi-K2.6-azure`) sort before lowercase ones
+Because uppercase model names (`My-Custom-Model`) sort before lowercase ones
 (`claude-sonnet-4.6`) in plain string comparison, this silently under-priced
 mixed-model sessions by up to 2x. `core.analyze_session()` fixes this by
 bucketing tokens per model and pricing each bucket independently — see

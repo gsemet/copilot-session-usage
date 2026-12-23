@@ -24,7 +24,7 @@ Each `.jsonl` file contains one JSON object per line. All events share a common 
   "dur": 4690,
   "sid": "functions.runSubagent:16",
   "type": "llm_request",
-  "name": "chat:Kimi-K2.6-azure",
+  "name": "chat:My-Custom-Model",
   "spanId": "d038da43016b3a73",
   "parentSpanId": "2bced85c2ac2b7ac",
   "status": "ok",
@@ -41,9 +41,9 @@ This is the only event type that contains cost information. All other events (`s
 ```json
 {
   "type": "llm_request",
-  "name": "chat:Kimi-K2.6-azure",
+  "name": "chat:My-Custom-Model",
   "attrs": {
-    "model": "Kimi-K2.6-azure",
+    "model": "My-Custom-Model",
     "inputTokens": 38393,
     "outputTokens": 275,
     "cachedTokens": 7552,
@@ -55,20 +55,20 @@ This is the only event type that contains cost information. All other events (`s
 
 | Field | Type | Meaning |
 |-------|------|---------|
-| `attrs.model` | string | Model identifier (e.g., `Kimi-K2.6-azure`, `gpt-4o`) |
+| `attrs.model` | string | Model identifier (e.g., `My-Custom-Model`, `gpt-4o`) |
 | `attrs.inputTokens` | integer | **Total** prompt tokens sent — cached and non-cached combined |
 | `attrs.outputTokens` | integer | Tokens generated |
 | `attrs.cachedTokens` | integer | Subset of `inputTokens` served from the provider's prompt cache (billed at the lower `cached_input` rate) |
-| `attrs.copilotUsageNanoAiu` | integer | VS Code's own AIC cost for this call in nano-units (÷ 1e9 = AIC, ÷ 1e11 = USD). Present for all Copilot-plan models (Claude, GPT, etc.). Absent for Azure-hosted models not billed via Copilot AIC (e.g. `Kimi-K2.6-azure`). |
+| `attrs.copilotUsageNanoAiu` | integer | VS Code's own AIC cost for this call in nano-units (÷ 1e9 = AIC, ÷ 1e11 = USD). Present for all Copilot-plan models (Claude, GPT, etc.). Absent for BYOK or custom-endpoint models not billed via Copilot AIC (e.g. `My-Custom-Model`). |
 | `attrs.ttft` | integer | Time to first token (ms) |
 
 > **Mixed-model sessions:** A single `.jsonl` file can contain `llm_request` events from
-> different models (e.g., 22 calls on `claude-sonnet-4.6` and 1 on `Kimi-K2.6-azure`).
+> different models (e.g., 22 calls on `claude-sonnet-4.6` and 1 on `My-Custom-Model`).
 > This happens when the user switches the active model mid-session or when the orchestrator
 > selects different models for different turns.
 >
 > **Critical:** never pick a single "dominant model" by alphabetical sort to price the
-> whole file — uppercase model names (like `Kimi-K2.6-azure`) sort before lowercase ones
+> whole file — uppercase model names (like `My-Custom-Model`) sort before lowercase ones
 > (like `claude-sonnet-4.6`), causing the cheaper model to be selected even when it handled
 > less than 1% of the tokens. Always aggregate token counts per model and price each bucket
 > independently.

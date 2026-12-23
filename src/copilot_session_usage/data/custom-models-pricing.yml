@@ -12,12 +12,15 @@
 # - output: Output token price per 1M tokens.
 # - notes: Optional notes about the model.
 
-- model: 'Kimi-K2.6-azure'
-  provider: custom
-  input: $0.00
-  cached_input: $0.00
-  output: $0.00
-  notes: >
-    Azure-hosted Kimi K2.6 deployment. Not part of GitHub Copilot AIC billing —
-    billed through Azure separately. Correctly reported as $0 AIC.
-    The Copilot-plan Kimi model is 'Kimi K3.1 Pro' in models-and-pricing.yml.
+#
+# The bundled list is empty: zero-billed BYOK and custom-endpoint models are
+# detected from their billing records. Example entry:
+#
+# - model: 'my-custom-model'
+#   provider: custom
+#   input: $0.00
+#   cached_input: $0.00
+#   output: $0.00
+#   notes: Billed outside GitHub Copilot.
+
+[]

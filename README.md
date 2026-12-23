@@ -224,7 +224,7 @@ copilot-session-usage list --dir /path/to/debug-logs --format table
 ## Features
 
 - **Token-level cost estimation** — per-model pricing with cache-hit discounts
-- **Multi-model sessions** — correctly handles sessions that call multiple models (e.g. Claude + Kimi)
+- **Multi-model sessions** — correctly handles sessions that call multiple models (e.g. Claude + GPT)
 - **Threshold-aware pricing** — long-context tier switching (e.g. GPT-5.4 > 272k tokens)
 - **Subagent cost attribution** — tracks `runSubagent` calls and their token usage
 - **VS Code and Copilot CLI/App providers** — `--agent all` (default, combined), `--agent vscode`, or `--agent cli`
@@ -385,7 +385,7 @@ Session:   19e03be0-9cfa-4f21-a19a-4bdb754b3965
 Title:     Implementation of new feature X
 Started:   2026-07-01T20:37:34Z
 Duration:  40588s  (active: 1083s)
-Models:    claude-sonnet-4.6, claude-haiku-4.5, Kimi-K2.6-azure
+Models:    claude-sonnet-4.6, claude-haiku-4.5, my-custom-model
 Input:     1,425,790 tokens (incl. cache)
 Output:    22,166 tokens
 Cached:    1,224,340 (86%)
