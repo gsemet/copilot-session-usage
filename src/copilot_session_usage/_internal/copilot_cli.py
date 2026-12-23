@@ -40,6 +40,81 @@ WORKSPACE_METADATA_FILENAME = "workspace.yaml"
 #: a diagnostic note.
 SUPPORTED_SCHEMA_VERSIONS: tuple[int, ...] = (1,)
 
+#: Event types the Copilot CLI/App emits that carry no usage, tool, or skill
+#: evidence this parser needs (conversation content, hooks, permissions, UI
+#: state, debug traces, Fusion orchestration). They are skipped silently;
+#: only types outside this set and the handled ones raise the
+#: "unrecognized type" diagnostic. ``model.*`` debug events repeat
+#: ``copilotUsage`` without billing, so ``session.usage_record`` stays the
+#: only per-call cost source.
+NON_USAGE_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "abort",
+        "assistant.fusion_phase_completed",
+        "assistant.fusion_phase_failed",
+        "assistant.message",
+        "assistant.turn_end",
+        "assistant.turn_start",
+        "external_tool.completed",
+        "hook.end",
+        "hook.start",
+        "human_response.recorded",
+        "instruction.update",
+        "instruction.update_delivery",
+        "model.captured_assignment_context",
+        "model.log",
+        "model.message",
+        "model.messages_snapshot",
+        "model.model_call_failure",
+        "model.model_call_started",
+        "model.model_call_success",
+        "model.response",
+        "model.telemetry",
+        "model.turn_ended",
+        "model.turn_failed",
+        "model.turn_retry",
+        "model.turn_started",
+        "permission.completed",
+        "permission.requested",
+        "session.auto_mode_resolved",
+        "session.binary_asset",
+        "session.canvas.recorded",
+        "session.canvas.removed",
+        "session.compaction_start",
+        "session.context_changed",
+        "session.error",
+        "session.fusion_change_checkpoint",
+        "session.fusion_commit_started",
+        "session.fusion_completed",
+        "session.fusion_handoff",
+        "session.fusion_resolved",
+        "session.fusion_route_failed",
+        "session.fusion_single_ended",
+        "session.info",
+        "session.mode_changed",
+        "session.mode_notice_delivered",
+        "session.model_change",
+        "session.permission_grants_recorded",
+        "session.permissions_changed",
+        "session.schedule_cancelled",
+        "session.schedule_created",
+        "session.schedule_rearmed",
+        "session.task_complete",
+        "session.tool_baseline",
+        "session.warning",
+        "skill.context_delivered_ref",
+        "skill.invoked_ref",
+        "subagent.configured",
+        "subagent.deselected",
+        "subagent.failed",
+        "subagent.selected",
+        "system.message",
+        "system.notification",
+        "tool_search.activated",
+        "user.message",
+    }
+)
+
 SESSION_ID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
@@ -109,6 +184,42 @@ def _compaction_model(data: dict[str, Any]) -> str:
         or _clean_str(_as_mapping(tokens.get("copilotUsage")).get("model"))
         or "unknown"
     )
+
+
+def _cache_write_1h_tokens(copilot_usage: dict[str, Any]) -> int | None:
+    """Return the 1-hour cache-write tokens billed in ``copilotUsage.tokenDetails``.
+
+    ``cacheWriteTokens`` counts every cache write; the billing detail splits
+    out the ``cache_write_1h`` tier, priced higher than the default 5-minute
+    write. ``None`` when the record has no ``tokenDetails`` at all.
+    """
+    details = copilot_usage.get("tokenDetails")
+    if not isinstance(details, list):
+        return None
+    return sum(
+        _as_int(item.get("tokenCount")) or 0
+        for item in details
+        if isinstance(item, dict) and item.get("tokenType") == "cache_write_1h"
+    )
+
+
+def _billed_input_per_m(copilot_usage: dict[str, Any]) -> float | None:
+    """Return the billed USD per million fresh input tokens from ``tokenDetails``.
+
+    Recent Copilot App/CLI versions no longer write ``isAuto``; the billed
+    per-token rate is what reveals the auto model selection discount.
+    """
+    details = copilot_usage.get("tokenDetails")
+    if not isinstance(details, list):
+        return None
+    for item in details:
+        if not isinstance(item, dict) or item.get("tokenType") != "input":
+            continue
+        batch = _as_number(item.get("batchSize"))
+        cost = _as_number(item.get("costPerBatch"))
+        if batch and cost is not None:
+            return cost / batch * 1_000_000 / core.NANO_AIU_PER_USD
+    return None
 
 
 # ─── Session-state root discovery ───────────────────────────────────────────
@@ -439,6 +550,7 @@ def parse_events_file(events_path: Path) -> dict[str, Any]:
                     if core.is_utility_model(model):
                         # Utility models (gpt-4o*, gpt-4.1*, gpt-5.4-nano*) are free.
                         continue
+                    copilot_usage = _as_mapping(usage.get("copilotUsage"))
                     stats["usage_calls"].append(
                         {
                             "ts_ms": ts_ms,
@@ -448,11 +560,15 @@ def parse_events_file(events_path: Path) -> dict[str, Any]:
                             "cached": _as_int(usage.get("cacheReadTokens")) or 0,
                             "cache_write": _as_int(usage.get("cacheWriteTokens")),
                             "output": out or 0,
-                            "nano_aiu": _as_number(
-                                _as_mapping(usage.get("copilotUsage")).get("totalNanoAiu")
-                            ),
+                            "cache_write_1h": _cache_write_1h_tokens(copilot_usage),
+                            "nano_aiu": _as_number(copilot_usage.get("totalNanoAiu")),
                             "initiator": _clean_str(usage.get("initiator")),
                             "premium_requests": _as_number(usage.get("cost")),
+                            "auto": (
+                                usage["isAuto"] if isinstance(usage.get("isAuto"), bool) else None
+                            ),
+                            "billed_input_per_m": _billed_input_per_m(copilot_usage),
+                            "byok": usage.get("isByok") is True,
                         }
                     )
                 elif etype == "session.compaction_complete":
@@ -466,6 +582,7 @@ def parse_events_file(events_path: Path) -> dict[str, Any]:
                     compaction_model = _compaction_model(data)
                     if core.is_utility_model(compaction_model):
                         continue
+                    copilot_usage = _as_mapping(tokens.get("copilotUsage"))
                     stats["compaction_calls"].append(
                         {
                             "ts_ms": ts_ms,
@@ -475,9 +592,8 @@ def parse_events_file(events_path: Path) -> dict[str, Any]:
                             "cached": _as_int(tokens.get("cacheReadTokens")) or 0,
                             "cache_write": _as_int(tokens.get("cacheWriteTokens")),
                             "output": out or 0,
-                            "nano_aiu": _as_number(
-                                _as_mapping(tokens.get("copilotUsage")).get("totalNanoAiu")
-                            ),
+                            "cache_write_1h": _cache_write_1h_tokens(copilot_usage),
+                            "nano_aiu": _as_number(copilot_usage.get("totalNanoAiu")),
                             "llm_calls": _as_int(tokens.get("requestCount"))
                             or _as_int(data.get("requestCount"))
                             or 1,
@@ -550,6 +666,8 @@ def parse_events_file(events_path: Path) -> dict[str, Any]:
                             "duration_ms": _as_number(data.get("durationMs")),
                             "model": _clean_str(data.get("model")),
                         }
+                elif etype in NON_USAGE_EVENT_TYPES:
+                    continue
                 elif isinstance(etype, str) and etype:
                     # A structured, non-empty event type this parser does not
                     # recognize (schema evolution, a newer producer, etc.).
@@ -836,7 +954,11 @@ def analyze_cli_session(
             "the provider-billed copilotUsage.totalNanoAiu of each call (1 nanoAiu = 1e-11 "
             "USD, cost_source 'billed'); calls without it are priced from "
             "data/models-and-pricing.yml with exact cache-write counts (cost_source "
-            "'estimated'). Shutdown/checkpoint snapshots are incomplete and only used for "
+            "'estimated'). Estimates apply the Auto-model discount to Auto calls (isAuto, or "
+            "a billed input rate at the discounted table rate) "
+            "and charge 1-hour cache writes at twice the input rate. Zero-billed BYOK or "
+            "custom-endpoint calls are not estimated (reconciliation.calls_not_estimated). "
+            "Shutdown/checkpoint snapshots are incomplete and only used for "
             "reconciliation.snapshot_usd. Models in fallback_pricing_models used the "
             "generic 'default' rate for estimated calls."
         ),
@@ -877,6 +999,7 @@ def build_cli_calls(stats: dict[str, Any]) -> list[dict[str, Any]]:
                 input_tokens=raw["input"],
                 cached_tokens=raw["cached"],
                 cache_write_tokens=raw["cache_write"],
+                cache_write_1h_tokens=raw.get("cache_write_1h"),
                 output_tokens=raw["output"],
                 nano_aiu=raw["nano_aiu"],
                 agent=agent_name,
@@ -890,6 +1013,9 @@ def build_cli_calls(stats: dict[str, Any]) -> list[dict[str, Any]]:
                 skill=_skill(agent_id, raw["ts_ms"]),
                 llm_calls=raw.get("llm_calls") or 1,
                 premium_requests=raw.get("premium_requests"),
+                auto=raw.get("auto"),
+                billed_input_per_m=raw.get("billed_input_per_m"),
+                byok=raw.get("byok", False),
             )
         )
     calls.sort(key=lambda c: (c["ts_ms"] is None, c["ts_ms"] or 0))

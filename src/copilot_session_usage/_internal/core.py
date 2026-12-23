@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import re
@@ -944,6 +945,7 @@ def estimate_cost(
     pricing: dict[str, Any],
     *,
     cache_write_tok: int | None = None,
+    cache_write_1h_tok: int | None = None,
     tier_input_tok: int | None = None,
 ) -> float:
     """Compute estimated USD cost.
@@ -968,6 +970,9 @@ def estimate_cost(
     is treated as fresh + cache-read + cache-write tokens and only the
     reported cache-write tokens are charged at ``cache_write_per_m`` (or the
     input rate when the model has no cache-write price).
+    ``cache_write_1h_tok`` is the subset of those writes billed at the
+    1-hour cache tier, which the published table does not list; it is
+    charged at ``CACHE_WRITE_1H_INPUT_MULTIPLIER`` times the input rate.
     ``tier_input_tok`` overrides the token count used to select the pricing
     tier; aggregate-only usage should pass a per-request-sized value rather
     than the session sum.
@@ -977,11 +982,14 @@ def estimate_cost(
     )
     if cache_write_tok is not None:
         fresh = max(0, input_tok - cached_tok - cache_write_tok)
-        write_rate = rates.get("cache_write_per_m") or rates.get("input_per_m", 0.0)
+        input_rate = rates.get("input_per_m", 0.0)
+        write_rate = rates.get("cache_write_per_m") or input_rate
+        write_1h = min(max(0, cache_write_1h_tok or 0), cache_write_tok)
         return (  # type: ignore[no-any-return]
-            fresh * rates.get("input_per_m", 0.0)
+            fresh * input_rate
             + cached_tok * rates.get("cache_per_m", 0.0)
-            + cache_write_tok * write_rate
+            + (cache_write_tok - write_1h) * write_rate
+            + write_1h * input_rate * CACHE_WRITE_1H_INPUT_MULTIPLIER
             + output_tok * rates.get("output_per_m", 0.0)
         ) / 1_000_000
     billable_input = max(0, input_tok - cached_tok)
@@ -1011,6 +1019,7 @@ def estimate_cost(
 #     input        total prompt tokens INCLUDING cached and cache-written tokens
 #     cached       cache-read tokens
 #     cache_write  cache-write tokens (None when the provider does not log it)
+#     cache_write_1h  subset of cache_write billed at the 1-hour tier (or None)
 #     output       completion tokens
 #     nano_aiu     billed cost in nanoAiu (1 nanoAiu = 1e-11 USD) or None
 #     agent        None for the main agent, else the subagent display name
@@ -1019,6 +1028,9 @@ def estimate_cost(
 #     kind         "request" | "compaction"
 #     skill        active skill at ``ts_ms`` or "unknown"
 #     llm_calls    number of billed LLM calls this record stands for (default 1)
+#     auto         True/False when the provider marked auto model selection, else None
+#     billed_input_per_m  billed USD per 1M fresh input tokens (or None)
+#     byok         True when the provider flagged a bring-your-own-key call
 
 SCHEMA_VERSION = 2
 
@@ -1030,6 +1042,19 @@ USD_DECIMALS = 6
 
 CALL_KIND_REQUEST = "request"
 CALL_KIND_COMPACTION = "compaction"
+
+#: Discount GitHub applies to calls routed by Copilot auto model selection
+#: (``usage.isAuto``). Observed in Copilot CLI/App billing records: every
+#: per-token rate in ``copilotUsage.tokenDetails`` is 70 % of the published
+#: rate.
+AUTO_MODEL_DISCOUNT = 0.30
+
+#: Relative tolerance when matching a billed input rate to the discounted rate.
+AUTO_RATE_TOLERANCE = 0.01
+
+#: 1-hour cache writes (``tokenType: cache_write_1h``) are billed at twice
+#: the input rate, versus the published 5-minute ``cache_write`` rate.
+CACHE_WRITE_1H_INPUT_MULTIPLIER = 2.0
 
 COST_SOURCE_BILLED = "billed"
 COST_SOURCE_ESTIMATED = "estimated"
@@ -1044,6 +1069,7 @@ def make_call(
     cached_tokens: int,
     output_tokens: int,
     cache_write_tokens: int | None = None,
+    cache_write_1h_tokens: int | None = None,
     nano_aiu: int | float | None = None,
     agent: str | None = None,
     agent_id: str | None = None,
@@ -1052,6 +1078,9 @@ def make_call(
     skill: str = "unknown",
     llm_calls: int = 1,
     premium_requests: int | float | None = None,
+    auto: bool | None = None,
+    byok: bool = False,
+    billed_input_per_m: float | None = None,
 ) -> dict[str, Any]:
     """Build a normalized call record (see the section comment for field semantics)."""
     return {
@@ -1060,6 +1089,7 @@ def make_call(
         "input": input_tokens,
         "cached": cached_tokens,
         "cache_write": cache_write_tokens,
+        "cache_write_1h": cache_write_1h_tokens,
         "output": output_tokens,
         "nano_aiu": nano_aiu,
         "agent": agent,
@@ -1069,6 +1099,9 @@ def make_call(
         "skill": skill,
         "llm_calls": llm_calls,
         "premium_requests": premium_requests,
+        "auto": auto,
+        "byok": byok,
+        "billed_input_per_m": billed_input_per_m,
     }
 
 
@@ -1077,35 +1110,85 @@ def _uncached_input(call: dict[str, Any]) -> int:
     return int(max(0, call["input"] - call["cached"] - (call.get("cache_write") or 0)))
 
 
+def _tier_input(call: dict[str, Any]) -> int:
+    """Return the per-request input size used to select the pricing tier."""
+    return int(call["input"] // max(1, call.get("llm_calls") or 1))
+
+
+def is_auto_call(call: dict[str, Any], pricing: dict[str, Any]) -> bool:
+    """Return True when the call was routed by Copilot auto model selection.
+
+    An explicit ``auto`` flag wins. Without one (recent Copilot App/CLI
+    versions dropped ``isAuto``), the call is auto when its billed input rate
+    equals the table input rate minus ``AUTO_MODEL_DISCOUNT``.
+    """
+    if call.get("auto") is not None:
+        return bool(call["auto"])
+    billed_rate = call.get("billed_input_per_m")
+    if not billed_rate or model_uses_fallback_pricing(call["model"], pricing):
+        return False
+    table_rate = _get_model_rates(call["model"], _tier_input(call), pricing).get("input_per_m")
+    if not table_rate:
+        return False
+    return math.isclose(
+        billed_rate, table_rate * (1 - AUTO_MODEL_DISCOUNT), rel_tol=AUTO_RATE_TOLERANCE
+    )
+
+
 def estimate_call_usd(call: dict[str, Any], pricing: dict[str, Any]) -> float:
     """Price one call from its tokens with the bundled price table (fallback path).
 
     The pricing tier is chosen from this call's own input size (per request,
     divided by ``llm_calls`` for records that stand for several requests).
+    Calls routed by auto model selection (see :func:`is_auto_call`) get
+    ``AUTO_MODEL_DISCOUNT``.
     """
-    requests = max(1, call.get("llm_calls") or 1)
-    return estimate_cost(
+    cost = estimate_cost(
         call["input"],
         call["output"],
         call["cached"],
         call["model"],
         pricing,
         cache_write_tok=call.get("cache_write"),
-        tier_input_tok=call["input"] // requests,
+        cache_write_1h_tok=call.get("cache_write_1h"),
+        tier_input_tok=_tier_input(call),
     )
+    if is_auto_call(call, pricing):
+        cost *= 1 - AUTO_MODEL_DISCOUNT
+    return cost
+
+
+def is_externally_billed(call: dict[str, Any], pricing: dict[str, Any]) -> bool:
+    """Return True when GitHub billed nothing because the model is not Copilot-priced.
+
+    Bring-your-own-key calls (``byok``) and custom endpoint models outside the
+    price table carry ``nano_aiu == 0``: the provider bills them directly, so
+    the price table must not estimate them.
+    """
+    nano = call.get("nano_aiu")
+    if nano is None:
+        return False
+    if call.get("byok"):
+        return True
+    return nano == 0 and model_uses_fallback_pricing(call["model"], pricing)
 
 
 def price_calls(calls: list[dict[str, Any]], pricing: dict[str, Any]) -> list[dict[str, Any]]:
     """Return copies of ``calls`` annotated with cost fields.
 
     Added fields: ``uncached_input``, ``usd`` (billed when ``nano_aiu`` is
-    present — including zero — else estimated), ``cost_source``, and
+    present — including zero — else estimated), ``cost_source``,
     ``token_estimate_usd`` (the price table applied to the call's tokens,
-    always computed so billing can be reconciled against it).
+    always computed so billing can be reconciled against it), and
+    ``external_billing`` (see :func:`is_externally_billed`; such calls keep
+    their billed zero and get no token estimate). ``auto`` is resolved to a
+    boolean with :func:`is_auto_call`.
     """
     priced: list[dict[str, Any]] = []
     for call in calls:
-        estimate = estimate_call_usd(call, pricing)
+        call = {**call, "auto": is_auto_call(call, pricing)}
+        external = is_externally_billed(call, pricing)
+        estimate = 0.0 if external else estimate_call_usd(call, pricing)
         nano = call.get("nano_aiu")
         billed = nano is not None
         priced.append(
@@ -1115,6 +1198,7 @@ def price_calls(calls: list[dict[str, Any]], pricing: dict[str, Any]) -> list[di
                 "usd": (nano / NANO_AIU_PER_USD) if nano is not None else estimate,
                 "cost_source": COST_SOURCE_BILLED if billed else COST_SOURCE_ESTIMATED,
                 "token_estimate_usd": estimate,
+                "external_billing": external,
             }
         )
     return priced
@@ -1174,9 +1258,16 @@ def build_reconciliation(priced: list[dict[str, Any]]) -> dict[str, Any]:
     carry one. ``estimated_from_tokens_usd`` applies the price table to the
     same billed calls (cache-write aware), so ``delta_pct`` measures how well
     the token formula reproduces billing. ``calls_without_billing`` counts
-    calls that had to be estimated.
+    calls that had to be estimated. ``auto_calls`` counts calls priced with
+    the auto model selection discount. ``calls_not_estimated`` counts
+    externally billed calls (BYOK or custom models, billed zero by GitHub),
+    which are left out of both sides.
     """
-    billed_calls = [c for c in priced if c["cost_source"] == COST_SOURCE_BILLED]
+    billed_calls = [
+        c
+        for c in priced
+        if c["cost_source"] == COST_SOURCE_BILLED and not c.get("external_billing")
+    ]
     billed = sum(c["usd"] for c in billed_calls)
     estimated = sum(c["token_estimate_usd"] for c in billed_calls)
     return {
@@ -1185,6 +1276,10 @@ def build_reconciliation(priced: list[dict[str, Any]]) -> dict[str, Any]:
         "delta_pct": round((estimated - billed) / billed * 100, 2) if billed > 0 else None,
         "calls_without_billing": sum(
             c.get("llm_calls") or 1 for c in priced if c["cost_source"] != COST_SOURCE_BILLED
+        ),
+        "auto_calls": sum(c.get("llm_calls") or 1 for c in priced if c.get("auto")),
+        "calls_not_estimated": sum(
+            c.get("llm_calls") or 1 for c in priced if c.get("external_billing")
         ),
     }
 
@@ -1256,7 +1351,11 @@ def summarize_calls(calls: list[dict[str, Any]], pricing: dict[str, Any]) -> dic
         "initiator_breakdown": initiator_breakdown,
         "reconciliation": build_reconciliation(priced),
         "fallback_pricing_models": sorted(
-            model for model in models if model_uses_fallback_pricing(model, pricing)
+            {
+                c["model"]
+                for c in priced
+                if not c["external_billing"] and model_uses_fallback_pricing(c["model"], pricing)
+            }
         ),
     }
 
@@ -1317,12 +1416,15 @@ def export_call(
         "input_tokens": priced["input"],
         "cached_tokens": priced["cached"],
         "cache_write_tokens": priced["cache_write"],
+        "cache_write_1h_tokens": priced.get("cache_write_1h"),
         "uncached_input_tokens": priced["uncached_input"],
         "output_tokens": priced["output"],
         "llm_calls": priced.get("llm_calls") or 1,
         "nano_aiu": priced["nano_aiu"],
         "estimated_usd": round(priced["usd"], USD_DECIMALS),
         "cost_source": priced["cost_source"],
+        "auto": priced.get("auto", False),
+        "external_billing": priced.get("external_billing", False),
         "agent": priced["agent"],
         "agent_id": priced["agent_id"],
         "initiator": priced["initiator"],
@@ -2661,6 +2763,8 @@ def aggregate_sessions(results: list[dict]) -> dict:
     compaction_usd: list[Any] = []
     billed = estimated = 0.0
     without_billing = 0
+    auto_calls = 0
+    not_estimated = 0
     have_reconciliation = False
     sources: list[str | None] = []
     per_model: dict[str, dict] = {}
@@ -2684,6 +2788,8 @@ def aggregate_sessions(results: list[dict]) -> dict:
             billed += _measured(rec.get("billed_usd"))
             estimated += _measured(rec.get("estimated_from_tokens_usd"))
             without_billing += _measured(rec.get("calls_without_billing"))
+            auto_calls += _measured(rec.get("auto_calls"))
+            not_estimated += _measured(rec.get("calls_not_estimated"))
 
         seen_models: set[str] = set()
         for m in r.get("model_breakdown", []):
@@ -2736,6 +2842,8 @@ def aggregate_sessions(results: list[dict]) -> dict:
             "estimated_from_tokens_usd": round(estimated, USD_DECIMALS),
             "delta_pct": round((estimated - billed) / billed * 100, 2) if billed > 0 else None,
             "calls_without_billing": without_billing,
+            "auto_calls": auto_calls,
+            "calls_not_estimated": not_estimated,
         }
 
     def _total(key: str) -> Any:
@@ -2852,6 +2960,8 @@ def get_queryable_fields() -> dict[str, str]:
         "reconciliation.estimated_from_tokens_usd": "Price table applied to billed calls (number)",
         "reconciliation.delta_pct": "Token-formula error versus billing in percent (number)",
         "reconciliation.calls_without_billing": "Calls that had to be estimated (number)",
+        "reconciliation.auto_calls": "Calls priced with the auto model discount (number)",
+        "reconciliation.calls_not_estimated": "Zero-billed BYOK/custom calls (number)",
         "model_breakdown": "Per-model token/cost breakdown (list[dict])",
         "model_breakdown[0].model": "Model name in first breakdown row (string)",
         "model_breakdown[0].input_tokens": "Input tokens for first model (number)",
@@ -2939,6 +3049,16 @@ def _render_columns(
     return lines
 
 
+def _reconciliation_extras(rec: dict) -> str:
+    """Return the optional auto/BYOK counters appended to a reconciliation line."""
+    parts = []
+    if rec.get("auto_calls"):
+        parts.append(f"{rec['auto_calls']:,} auto")
+    if rec.get("calls_not_estimated"):
+        parts.append(f"{rec['calls_not_estimated']:,} BYOK/custom not estimated")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
 def render_table_single(data: dict) -> str:
     """Render one session as a human-readable block, adapting to available fields."""
     lines: list[str] = []
@@ -2982,7 +3102,7 @@ def render_table_single(data: dict) -> str:
         lines.append(
             f"Reconcile: billed ${rec['billed_usd']:.4f} vs tokens "
             f"${rec['estimated_from_tokens_usd']:.4f} ({delta}); "
-            f"{rec['calls_without_billing']} calls unbilled"
+            f"{rec['calls_without_billing']} calls unbilled{_reconciliation_extras(rec)}"
         )
 
     diagnostics = data.get("diagnostics")
@@ -3291,6 +3411,10 @@ def render_aggregate(data: dict) -> str:
     return "\n".join(lines)
 
 
+#: Session titles in the span table are flattened and cut to this width.
+SPAN_TITLE_WIDTH = 60
+
+
 def render_span_report(data: dict) -> str:
     """Render the compact date-span report as total/model/session sections."""
     period = data.get("period", {})
@@ -3334,7 +3458,7 @@ def render_span_report(data: dict) -> str:
         lines.append(
             f"  Reconciliation: billed ${rec['billed_usd']:.4f}, tokens-formula "
             f"${rec['estimated_from_tokens_usd']:.4f} ({_na(rec.get('delta_pct'), '{:+.2f}%')}), "
-            f"{rec['calls_without_billing']:,} unbilled calls"
+            f"{rec['calls_without_billing']:,} unbilled calls{_reconciliation_extras(rec)}"
         )
 
     model_rows = [
@@ -3366,7 +3490,7 @@ def render_span_report(data: dict) -> str:
         total = session.get("total", {})
         session_rows.append(
             (
-                session.get("title") or "(no title)",
+                " ".join((session.get("title") or "(no title)").split())[:SPAN_TITLE_WIDTH],
                 session.get("provider") or "vscode",
                 (session.get("started_at") or session.get("created_at") or "")[:19],
                 _na(session.get("duration_seconds")),

@@ -26,7 +26,8 @@ Every token block (session `total`, `model_breakdown`, `subagents`,
 `cache_ratio` and `compaction` (`calls`, `estimated_usd`); sessions add
 `initiator_breakdown`, and sessions and summaries add a `reconciliation` block
 (`billed_usd`, `estimated_from_tokens_usd`, `delta_pct`,
-`calls_without_billing`, plus `snapshot_usd`/`snapshot_delta_usd` for CLI).
+`calls_without_billing`, `auto_calls`, `calls_not_estimated`, plus
+`snapshot_usd`/`snapshot_delta_usd` for CLI).
 
 `aggregate_sessions` returns a flat summary with the same fields. The old
 `total_tokens`, `cost_per_1m_*`, `split_ratio`, `avg_cache_ratio`,

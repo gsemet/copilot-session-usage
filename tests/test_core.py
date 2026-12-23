@@ -582,6 +582,96 @@ def test_summarize_calls_reconciliation_block():
     assert rec["calls_without_billing"] == 1
 
 
+PRICING_WRITE = {
+    "models": {
+        "claude-opus-5.5": [
+            {
+                "input_per_m": 4.0,
+                "output_per_m": 20.0,
+                "cache_per_m": 0.4,
+                "cache_write_per_m": 5.0,
+                "tier": "Default",
+            }
+        ],
+        "default": PRICING["models"]["default"],
+    }
+}
+
+
+def test_estimate_cost_charges_1h_cache_writes_at_twice_input():
+    cost = core.estimate_cost(
+        3_000_000,
+        0,
+        0,
+        "claude-opus-5.5",
+        PRICING_WRITE,
+        cache_write_tok=3_000_000,
+        cache_write_1h_tok=1_000_000,
+    )
+    assert cost == pytest.approx(2 * 5.0 + 1 * 8.0)
+
+
+def test_reconciliation_applies_auto_discount_to_token_estimate():
+    # 1M fresh input on Opus 5.5 = $4.00 at the published rate, billed 30 % less.
+    auto = _call("claude-opus-5.5", 1_000_000, 0, write=0, nano=280_000_000_000, auto=True)
+    rec = core.summarize_calls([auto], PRICING_WRITE)["reconciliation"]
+    assert rec["estimated_from_tokens_usd"] == pytest.approx(2.80)
+    assert rec["delta_pct"] == pytest.approx(0.0)
+    assert rec["auto_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    ("auto", "billed_rate", "expected"),
+    [(None, 2.80, True), (None, 4.0, False), (False, 2.80, False), (None, None, False)],
+)
+def test_is_auto_call_infers_discount_from_billed_input_rate(auto, billed_rate, expected):
+    call = _call("claude-opus-5.5", 1000, 0, auto=auto, billed_input_per_m=billed_rate)
+    assert core.is_auto_call(call, PRICING_WRITE) is expected
+
+
+def test_auto_discount_applies_to_unbilled_estimates():
+    call = _call("claude-opus-5.5", 1_000_000, 0, write=0, auto=True)
+    total = core.summarize_calls([call], PRICING_WRITE)["total"]
+    assert total["estimated_usd"] == pytest.approx(2.80)
+
+
+@pytest.mark.parametrize(
+    ("model", "byok"),
+    [("custom/endpoint-model", False), ("claude-opus-5.5", True)],
+)
+def test_zero_billed_byok_or_custom_calls_are_not_estimated(model, byok):
+    external = _call(model, 1_000_000, 0, write=0, nano=0, byok=byok)
+    billed = _call("claude-opus-5.5", 1_000_000, 0, write=0, nano=400_000_000_000)
+    summary = core.summarize_calls([external, billed], PRICING_WRITE)
+    rec = summary["reconciliation"]
+    assert summary["total"]["estimated_usd"] == pytest.approx(4.0)
+    assert rec["billed_usd"] == pytest.approx(4.0)
+    assert rec["estimated_from_tokens_usd"] == pytest.approx(4.0)
+    assert rec["calls_not_estimated"] == 1
+    assert summary["fallback_pricing_models"] == []
+
+
+def test_zero_billed_known_model_is_still_reconciled():
+    call = _call("claude-opus-5.5", 1_000_000, 0, write=0, nano=0)
+    rec = core.summarize_calls([call], PRICING_WRITE)["reconciliation"]
+    assert rec["calls_not_estimated"] == 0
+    assert rec["estimated_from_tokens_usd"] == pytest.approx(4.0)
+
+
+def test_render_span_report_truncates_long_session_titles():
+    session = {
+        "title": "first line\n" + "x" * 500,
+        "provider": "cli",
+        "started_at": "2026-12-23T09:00:00Z",
+        "duration_seconds": 1,
+        "total": {"llm_calls": 1, "estimated_usd": 0.1},
+    }
+    text = core.render_span_report({"period": {}, "total": {}, "sessions": [session]})
+    row = next(line for line in text.splitlines() if "first line" in line)
+    assert "first line " + "x" * (core.SPAN_TITLE_WIDTH - 11) + " " in row
+    assert "x" * core.SPAN_TITLE_WIDTH not in row
+
+
 def test_summarize_calls_empty_is_zero_not_unavailable():
     summary = core.summarize_calls([], PRICING)
     assert summary["total"]["input_tokens"] == 0
@@ -679,12 +769,15 @@ def test_export_call_fields_and_deterministic_order():
         "input_tokens",
         "cached_tokens",
         "cache_write_tokens",
+        "cache_write_1h_tokens",
         "uncached_input_tokens",
         "output_tokens",
         "llm_calls",
         "nano_aiu",
         "estimated_usd",
         "cost_source",
+        "auto",
+        "external_billing",
         "agent",
         "agent_id",
         "initiator",

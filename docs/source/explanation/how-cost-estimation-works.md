@@ -47,10 +47,31 @@ counts usually get one of these wrong, so use `span`, `calls` and the
 
 Every session, batch summary and span carries a `reconciliation` block:
 `billed_usd` (sum of billed nanoAIU), `estimated_from_tokens_usd` (the price
-table applied to the same calls, cache-write aware), `delta_pct`, and
-`calls_without_billing`. For CLI it also has `snapshot_usd` and
-`snapshot_delta_usd`. A small `delta_pct` shows the token formula is sound; the
-billed figure remains the one reported as `estimated_usd`.
+table applied to the same calls, cache-write aware), `delta_pct`,
+`calls_without_billing`, `auto_calls` and `calls_not_estimated`. For CLI it also
+has `snapshot_usd` and `snapshot_delta_usd`. A small `delta_pct` shows the token
+formula is sound; the billed figure remains the one reported as `estimated_usd`.
+
+`delta_pct` is a diagnostic, not an accuracy guarantee. It can drift when
+billing applies a discount the log does not mark, or when the price table is
+missing a model. Known causes are handled as follows:
+
+- **Auto model selection.** Calls routed by the Auto model picker get their
+  token estimate reduced by `AUTO_MODEL_DISCOUNT` (30 %), the discount observed
+  in the billed `copilotUsage.tokenDetails` of local logs. GitHub's public
+  documentation mentions a smaller discount, so treat this rate as observed
+  behavior. Some Copilot CLI and Copilot App versions mark such calls with
+  `isAuto`; recent versions omit it. Without the marker, a call counts as Auto
+  when its billed input rate is the table rate minus 30 % (within 1 %).
+  `auto_calls` counts these calls. On local logs from December 2026 this
+  brought `delta_pct` from about +12 % to +0.2 %.
+- **One-hour cache writes.** When `tokenDetails` reports `cache_write_1h`
+  tokens, they are priced at twice the input rate; the remaining cache writes
+  use the table's `cache_write` rate.
+- **BYOK and custom endpoints.** A call billed at zero nanoAIU that is marked
+  `isByok`, or whose model is absent from the price table, is billed outside
+  Copilot. It is not estimated, is excluded from the reconciliation and from
+  `fallback_pricing_models`, and is counted in `calls_not_estimated`.
 
 ---
 
@@ -299,8 +320,10 @@ exceeds the records total by more than $0.005 (`reconciliation.snapshot_usd`,
 shut down (active or interrupted), or whose records continue after the last
 shutdown, is fully analyzed.
 
-Event types this parser does not recognize, and schema versions other than
-the currently validated one, are skipped rather than treated as fatal — the
+Known event types that never carry billing (assistant messages, hooks,
+permissions, `model.*` debug events, UI and session-state events) are ignored
+silently. Event types this parser does not recognize, and schema versions other
+than the currently validated one, are skipped rather than treated as fatal — the
 session is still analyzed from the events it does understand, and a note is
 added to `diagnostics` explaining what was skipped.
 
@@ -314,8 +337,10 @@ costed on its own:
   "billed"`); otherwise it is priced from the table (`"estimated"`), using the
   reported cache-write count: `inputTokens` includes cache reads and cache
   writes, so fresh input is `inputTokens - cacheReadTokens - cacheWriteTokens`,
-  and only `cacheWriteTokens` are charged at the cache-write rate. The pricing
-  tier is chosen from that call's own input size.
+  and only `cacheWriteTokens` are charged at the cache-write rate (1-hour cache
+  writes from `tokenDetails` at twice the input rate). The pricing tier is
+  chosen from that call's own input size. Calls marked `isAuto` receive the
+  Auto discount; zero-billed BYOK or custom-endpoint calls are not estimated.
 - `total.estimated_usd` is the sum of all call costs (requests and
   compactions); `model_breakdown` row USD sums exactly to it.
 - `subagents` rows are built from the calls' `agentId` (name from

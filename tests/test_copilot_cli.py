@@ -550,6 +550,35 @@ def test_parse_events_file_unknown_event_type_counted(tmp_path):
     assert stats["unknown_event_types"] == {"totally.unknown": 2, "another.unknown": 1}
 
 
+def test_parse_events_file_known_non_usage_types_are_not_unknown(tmp_path):
+    events = [{"type": "session.start", "data": {"sessionId": SID}, "timestamp": None}]
+    events += [
+        {"type": etype, "data": {}, "timestamp": None}
+        for etype in ("assistant.message", "hook.start", "model.model_call_success")
+    ]
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    assert copilot_cli.parse_events_file(events_path)["unknown_event_types"] == {}
+
+
+def test_parse_events_file_reads_auto_byok_and_1h_cache_writes(tmp_path):
+    record = _usage_event("2026-12-23T09:00:00Z", "u1", write=300, nano=0)
+    usage = record["data"]["usage"]
+    usage["isAuto"] = True
+    usage["isByok"] = True
+    usage["copilotUsage"]["tokenDetails"] = [
+        {"tokenType": "input", "tokenCount": 700, "batchSize": 1_000_000, "costPerBatch": 7e10},
+        {"tokenType": "cache_write", "tokenCount": 100},
+        {"tokenType": "cache_write_1h", "tokenCount": 200},
+    ]
+    events = [{"type": "session.start", "data": {"sessionId": SID}, "timestamp": None}, record]
+    events_path = tmp_path / "events.jsonl"
+    events_path.write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+    call = copilot_cli.build_cli_calls(copilot_cli.parse_events_file(events_path))[0]
+    assert (call["auto"], call["byok"], call["cache_write_1h"]) == (True, True, 200)
+    assert call["billed_input_per_m"] == pytest.approx(0.70)
+
+
 def test_parse_events_file_subagent_events_without_agent_id_not_unknown(tmp_path):
     """A recognized subagent.* type without an agentId is dropped, not mistaken for.
 
