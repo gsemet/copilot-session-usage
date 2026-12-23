@@ -18,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import multiprocessing
 import os
 import re
@@ -1043,14 +1042,9 @@ USD_DECIMALS = 6
 CALL_KIND_REQUEST = "request"
 CALL_KIND_COMPACTION = "compaction"
 
-#: Discount GitHub applies to calls routed by Copilot auto model selection
-#: (``usage.isAuto``). Observed in Copilot CLI/App billing records: every
-#: per-token rate in ``copilotUsage.tokenDetails`` is 70 % of the published
-#: rate.
-AUTO_MODEL_DISCOUNT = 0.30
-
-#: Relative tolerance when matching a billed input rate to the discounted rate.
-AUTO_RATE_TOLERANCE = 0.01
+#: Relative tolerance before a billed input rate below the table rate counts
+#: as a discount (absorbs rounding in ``copilotUsage.tokenDetails``).
+BILLED_RATE_TOLERANCE = 0.01
 
 #: 1-hour cache writes (``tokenType: cache_write_1h``) are billed at twice
 #: the input rate, versus the published 5-minute ``cache_write`` rate.
@@ -1115,24 +1109,38 @@ def _tier_input(call: dict[str, Any]) -> int:
     return int(call["input"] // max(1, call.get("llm_calls") or 1))
 
 
+def billed_discount(call: dict[str, Any], pricing: dict[str, Any]) -> float:
+    """Return the discount GitHub applied to this call, read from its billing.
+
+    The discount is ``1 - billed / table`` input rate, where the billed rate
+    comes from ``copilotUsage.tokenDetails``. Nothing is hardcoded: promotions
+    such as the Auto model selection discount are picked up while they last
+    and disappear when billing returns to the table rate. Returns 0.0 when the
+    billed rate is unknown, zero, or not below the table rate (beyond
+    ``BILLED_RATE_TOLERANCE``).
+    """
+    billed_rate = call.get("billed_input_per_m")
+    if not billed_rate or model_uses_fallback_pricing(call["model"], pricing):
+        return 0.0
+    table_rate = _get_model_rates(call["model"], _tier_input(call), pricing).get("input_per_m")
+    if not table_rate:
+        return 0.0
+    ratio = billed_rate / table_rate
+    if ratio >= 1 - BILLED_RATE_TOLERANCE:
+        return 0.0
+    return float(1 - ratio)
+
+
 def is_auto_call(call: dict[str, Any], pricing: dict[str, Any]) -> bool:
     """Return True when the call was routed by Copilot auto model selection.
 
     An explicit ``auto`` flag wins. Without one (recent Copilot App/CLI
-    versions dropped ``isAuto``), the call is auto when its billed input rate
-    equals the table input rate minus ``AUTO_MODEL_DISCOUNT``.
+    versions dropped ``isAuto``), a call billed below the table input rate
+    (see :func:`billed_discount`) counts as auto.
     """
     if call.get("auto") is not None:
         return bool(call["auto"])
-    billed_rate = call.get("billed_input_per_m")
-    if not billed_rate or model_uses_fallback_pricing(call["model"], pricing):
-        return False
-    table_rate = _get_model_rates(call["model"], _tier_input(call), pricing).get("input_per_m")
-    if not table_rate:
-        return False
-    return math.isclose(
-        billed_rate, table_rate * (1 - AUTO_MODEL_DISCOUNT), rel_tol=AUTO_RATE_TOLERANCE
-    )
+    return billed_discount(call, pricing) > 0
 
 
 def estimate_call_usd(call: dict[str, Any], pricing: dict[str, Any]) -> float:
@@ -1140,8 +1148,8 @@ def estimate_call_usd(call: dict[str, Any], pricing: dict[str, Any]) -> float:
 
     The pricing tier is chosen from this call's own input size (per request,
     divided by ``llm_calls`` for records that stand for several requests).
-    Calls routed by auto model selection (see :func:`is_auto_call`) get
-    ``AUTO_MODEL_DISCOUNT``.
+    The discount observed in the call's own billing (see
+    :func:`billed_discount`) is applied to the whole estimate.
     """
     cost = estimate_cost(
         call["input"],
@@ -1153,9 +1161,7 @@ def estimate_call_usd(call: dict[str, Any], pricing: dict[str, Any]) -> float:
         cache_write_1h_tok=call.get("cache_write_1h"),
         tier_input_tok=_tier_input(call),
     )
-    if is_auto_call(call, pricing):
-        cost *= 1 - AUTO_MODEL_DISCOUNT
-    return cost
+    return cost * (1 - billed_discount(call, pricing))
 
 
 def is_externally_billed(call: dict[str, Any], pricing: dict[str, Any]) -> bool:

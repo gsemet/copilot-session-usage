@@ -611,28 +611,41 @@ def test_estimate_cost_charges_1h_cache_writes_at_twice_input():
     assert cost == pytest.approx(2 * 5.0 + 1 * 8.0)
 
 
-def test_reconciliation_applies_auto_discount_to_token_estimate():
-    # 1M fresh input on Opus 5.5 = $4.00 at the published rate, billed 30 % less.
-    auto = _call("claude-opus-5.5", 1_000_000, 0, write=0, nano=280_000_000_000, auto=True)
+@pytest.mark.parametrize("billed_rate", [2.80, 3.60])
+def test_reconciliation_applies_billed_discount_to_token_estimate(billed_rate):
+    # 1M fresh input on Opus 5.5 = $4.00 at the table rate; any discount is read
+    # from the billed rate, so a promotion ending needs no package update.
+    nano = int(billed_rate * core.NANO_AIU_PER_USD)
+    auto = _call(
+        "claude-opus-5.5", 1_000_000, 0, write=0, nano=nano, billed_input_per_m=billed_rate
+    )
     rec = core.summarize_calls([auto], PRICING_WRITE)["reconciliation"]
-    assert rec["estimated_from_tokens_usd"] == pytest.approx(2.80)
+    assert rec["estimated_from_tokens_usd"] == pytest.approx(billed_rate)
     assert rec["delta_pct"] == pytest.approx(0.0)
     assert rec["auto_calls"] == 1
 
 
 @pytest.mark.parametrize(
     ("auto", "billed_rate", "expected"),
-    [(None, 2.80, True), (None, 4.0, False), (False, 2.80, False), (None, None, False)],
+    [
+        (None, 2.80, True),
+        (None, 3.98, False),
+        (None, 4.0, False),
+        (False, 2.80, False),
+        (True, None, True),
+        (None, None, False),
+        (None, 0.0, False),
+    ],
 )
 def test_is_auto_call_infers_discount_from_billed_input_rate(auto, billed_rate, expected):
     call = _call("claude-opus-5.5", 1000, 0, auto=auto, billed_input_per_m=billed_rate)
     assert core.is_auto_call(call, PRICING_WRITE) is expected
 
 
-def test_auto_discount_applies_to_unbilled_estimates():
+def test_auto_flag_without_billed_rate_keeps_table_estimate():
     call = _call("claude-opus-5.5", 1_000_000, 0, write=0, auto=True)
     total = core.summarize_calls([call], PRICING_WRITE)["total"]
-    assert total["estimated_usd"] == pytest.approx(2.80)
+    assert total["estimated_usd"] == pytest.approx(4.0)
 
 
 @pytest.mark.parametrize(

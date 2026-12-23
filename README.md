@@ -54,9 +54,10 @@ Errors measured on ten days of real usage before these rules were in place:
 
 With the per-call pipeline, totals match an independent sum of billed amounts
 to the micro-dollar on both providers. The token-based recomputation
-(`reconciliation.delta_pct`), which accounts for Auto-model discounts, 1-hour
-cache writes and BYOK/custom endpoints, stayed within 0.3% on 30 days of local
-logs. It is a diagnostic: models missing from the price table make it drift.
+(`reconciliation.delta_pct`) applies the discount read from each billed call
+(such as the Auto model promotion, with no hardcoded rate) and accounts for
+1-hour cache writes and BYOK/custom endpoints. It stayed within 0.3% on 30 days
+of local logs. It is a diagnostic: models missing from the price table make it drift.
 
 ## Chronicle and copilot-session-usage
 

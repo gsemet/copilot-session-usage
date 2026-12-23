@@ -56,15 +56,18 @@ formula is sound; the billed figure remains the one reported as `estimated_usd`.
 billing applies a discount the log does not mark, or when the price table is
 missing a model. Known causes are handled as follows:
 
-- **Auto model selection.** Calls routed by the Auto model picker get their
-  token estimate reduced by `AUTO_MODEL_DISCOUNT` (30 %), the discount observed
-  in the billed `copilotUsage.tokenDetails` of local logs. GitHub's public
-  documentation mentions a smaller discount, so treat this rate as observed
-  behavior. Some Copilot CLI and Copilot App versions mark such calls with
-  `isAuto`; recent versions omit it. Without the marker, a call counts as Auto
-  when its billed input rate is the table rate minus 30 % (within 1 %).
-  `auto_calls` counts these calls. On local logs from December 2026 this
-  brought `delta_pct` from about +12 % to +0.2 %.
+- **Billed discounts (Auto model selection).** Copilot CLI and Copilot App
+  billing records carry the per-token rates actually charged
+  (`copilotUsage.tokenDetails`). When the billed input rate is below the table
+  rate (by more than 1 %), the token estimate is reduced by the same ratio.
+  No discount rate is hardcoded: a promotion such as the Auto model discount
+  (30 % in December 2026) is applied while it lasts, and estimates return to
+  the table rate when it ends, without a package update. Such calls count as
+  Auto in `auto_calls`, as do calls explicitly marked `isAuto` (marked calls
+  without billed rates keep the table estimate). On local logs from December
+  2026 this brought `delta_pct` from about +12 % to +0.2 %. Because the input
+  rate comes from billing, `delta_pct` then mainly checks token counts and the
+  output and cache rates.
 - **One-hour cache writes.** When `tokenDetails` reports `cache_write_1h`
   tokens, they are priced at twice the input rate; the remaining cache writes
   use the table's `cache_write` rate.
