@@ -141,11 +141,19 @@ wrong. Use `span`, `calls` and the `reconciliation` block instead:
   (`snapshot_usd`, `snapshot_delta_usd`), never for totals.
 - **Utility models are free** on the VS Code path and excluded from totals.
 - **The long-context tier is chosen per call** from that call's input size.
+- **Auto model selection is discounted**: CLI/App Auto calls (marked `isAuto`,
+  or billed at 70 % of the table input rate) are estimated 30 % below the table
+  (`reconciliation.auto_calls`).
+- **1-hour cache writes** (`cache_write_1h` in the billing details) cost twice
+  the input rate.
+- **BYOK/custom-endpoint calls billed at zero are not Copilot costs**: they are
+  not estimated (`reconciliation.calls_not_estimated`).
 
 Billed nanoAIU is used when logged (`cost_source: "billed"`); the price table is
 a fallback only (`"estimated"`, or `"mixed"`). `reconciliation` (`billed_usd`,
-`estimated_from_tokens_usd`, `delta_pct`, `calls_without_billing`) proves the
-formula. Removed fields — do not look for them: `total_tokens`, `cost_per_1m_*`,
+`estimated_from_tokens_usd`, `delta_pct`, `calls_without_billing`, `auto_calls`,
+`calls_not_estimated`) checks the formula; a non-zero `delta_pct` is a
+diagnostic, not an error in the billed totals. Removed fields — do not look for them: `total_tokens`, `cost_per_1m_*`,
 `split_ratio`, `avg_cache_ratio`, `total_*`-prefixed aggregate keys, aggregate
 `total_*_duration`, `provider_usage.subagents`, `unattributed_usd`.
 
@@ -223,6 +231,9 @@ breakdown are all computed from those calls. Notes to report:
   `session.shutdown`/checkpoint snapshots appear only in `reconciliation`.
 - A session with no usage records and no compaction usage has `null` totals.
 - Without billed figures, token pricing is an estimate (tier chosen per call).
+- Known event types without billing (hooks, assistant messages, `model.*`
+  debug events, UI events) are ignored; only truly unknown types are reported
+  in `diagnostics`.
 
 ## Skill-Aware Analysis
 

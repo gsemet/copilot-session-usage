@@ -53,8 +53,10 @@ Errors measured on ten days of real usage before these rules were in place:
 | Unweighted cache ratio | 0.80 reported instead of 0.95 |
 
 With the per-call pipeline, totals match an independent sum of billed amounts
-to the micro-dollar on both providers. The token-based recomputation stays
-within 0.2% (`reconciliation.delta_pct`).
+to the micro-dollar on both providers. The token-based recomputation
+(`reconciliation.delta_pct`), which accounts for Auto-model discounts, 1-hour
+cache writes and BYOK/custom endpoints, stayed within 0.3% on 30 days of local
+logs. It is a diagnostic: models missing from the price table make it drift.
 
 ## Chronicle and copilot-session-usage
 
@@ -159,7 +161,8 @@ counts routinely get these wrong, so rely on `span`, `calls` and the
 Billed nanoAIU is used whenever logged (`cost_source: "billed"`); the price
 table is only a fallback (`"estimated"`). Every session and span carries
 `reconciliation` (`billed_usd`, `estimated_from_tokens_usd`, `delta_pct`,
-`calls_without_billing`) to verify the formula. See
+`calls_without_billing`, `auto_calls`, `calls_not_estimated`) to verify the
+formula. See
 [Don't recompute costs yourself](docs/source/explanation/how-cost-estimation-works.md#dont-recompute-costs-yourself).
 
 Analysis is **offline**: pricing is never refreshed automatically. Run

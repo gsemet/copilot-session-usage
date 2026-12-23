@@ -65,8 +65,8 @@ listed only if it has an in-window call, and its figures count only those calls.
 - `fallback_pricing_models`
 - `sessions_with_unavailable_cost`
 
-`reconciliation` holds `billed_usd`, `estimated_from_tokens_usd`, `delta_pct`
-and `calls_without_billing`; it is also present on each session (CLI adds
+`reconciliation` holds `billed_usd`, `estimated_from_tokens_usd`, `delta_pct`,
+`calls_without_billing`, `auto_calls` and `calls_not_estimated`; it is also present on each session (CLI adds
 `snapshot_usd` and `snapshot_delta_usd`).
 
 Each `models` row contains `model`, `session_count`, the same explicit token
