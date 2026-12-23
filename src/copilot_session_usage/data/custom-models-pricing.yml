@@ -20,4 +20,4 @@
   notes: >
     Azure-hosted Kimi K2.6 deployment. Not part of GitHub Copilot AIC billing —
     billed through Azure separately. Correctly reported as $0 AIC.
-    The Copilot-plan Kimi model is 'Kimi K2.7 Code' in models-and-pricing.yml.
+    The Copilot-plan Kimi model is 'Kimi K3.1 Pro' in models-and-pricing.yml.
