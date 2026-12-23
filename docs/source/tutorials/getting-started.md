@@ -45,8 +45,9 @@ Each field:
 
 ## Analyze a Copilot CLI or Copilot App session
 
-VS Code remains the default provider. To analyze sessions created by standalone
-Copilot CLI or the Copilot App, select the `cli` provider explicitly:
+The default provider, `all`, already combines VS Code with Copilot CLI and the
+Copilot App. To restrict the analysis to sessions created by standalone Copilot
+CLI or the Copilot App, select the `cli` provider:
 
 ```bash
 # Analyze the most recently modified Copilot CLI/App session

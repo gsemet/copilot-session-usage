@@ -13,8 +13,9 @@ tiers), and prints a cost report in seconds — all from files already on your
 machine, with no network access required.
 
 The most common use: after a heavy agentic session, run
-`copilot-session-usage latest` (or `copilot-session-usage --agent cli latest`
-for Copilot CLI/App sessions) to see what it cost.
+`copilot-session-usage latest` to see what it cost. It covers VS Code, Copilot
+CLI and Copilot App sessions; add `--agent vscode` or `--agent cli` to restrict
+it to one provider.
 
 Links to source code: [gsemet/copilot-session-usage](https://github.com/gsemet/copilot-session-usage)
 
