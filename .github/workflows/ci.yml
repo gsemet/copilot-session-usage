@@ -48,6 +48,8 @@ jobs:
 
   cross-platform:
     runs-on: ${{ matrix.os }}
+    # macOS runners are often unavailable; do not block PRs or releases on them.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
